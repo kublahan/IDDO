@@ -176,8 +176,15 @@ article,.topic,.summary>details{border-top:1px solid var(--border);padding:16px 
 .solution-pair{align-items:flex-start}
 .solution-pair>div:last-child{width:52%}
 .wrong-pair{margin-top:5px}
-.correct-order{padding:0;list-style:none}
-.correct-order li{margin:0}
+.order-solution{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))}
+.order-solution .sequence-list{padding:0;list-style:none;margin:8px 0 0}
+.order-solution .sequence-row{margin:0;flex-wrap:nowrap;overflow-wrap:anywhere}
+.order-solution .option-status{display:block}
+@supports (grid-template-rows:subgrid){
+ .order-solution{row-gap:10px}
+ .order-solution>section{display:grid;grid-template-rows:subgrid;grid-row:span calc(var(--steps) + 1)}
+ .order-solution .sequence-list{grid-template-rows:subgrid;grid-row:span var(--steps);margin:0}
+}
 .answer-value{display:block;font-size:clamp(24px,4vw,32px);line-height:1.35;margin:3px 0}
 .answer-note{padding:12px 16px;margin-top:14px;border-left:3px solid var(--border);background:var(--paper)}
 .answer-note p{margin:6px 0}
@@ -2144,7 +2151,10 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
   }
 
   function proof(q) {
-    const source = summary(q, 'source');
+    const source = q.type === 'sequence'
+      ? 'По обозначениям в PDF · ' + ExamChecker.checkAnswer(q, null, { answerKeyMode: 'source' }).correctDisplay
+          .map(id => q.sequenceItems.find(item => item.id === id)?.label).join(' → ')
+      : summary(q, 'source');
     return `<details class="source-proof"><summary>Оригинал PDF · стр. ${q.page}</summary>
       <p><strong>Ключ преподавателя</strong></p><p>${rich(source)}</p>
       <img loading="lazy" alt="Задание и ответ преподавателя" data-proof="${q.id}"></details>`;
@@ -2172,9 +2182,19 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
       }).join('')}</div>`;
     } else if (q.type === 'sequence') {
       const byId = new Map(view.sequenceItems.map(item => [item.id, item]));
-      primary = `<ol class="sequence-list correct-order" aria-label="Правильная последовательность">${key.map((id, index) =>
-        `<li class="sequence-row" data-item-id="${esc(id)}"><span class="option-key" aria-hidden="true">${index + 1}</span>
-          <span>${rich(byId.get(id)?.text)}</span></li>`).join('')}</ol>`;
+      const compare = Array.isArray(draft) && draft.length > 0 && !grade.isCorrect;
+      const orderList = (ids, submitted) => {
+        const title = submitted ? 'Ваш порядок' : 'Правильная последовательность';
+        return `<section><strong class="${submitted ? 'bad' : 'good'}">${submitted ? '' : '✓ '}${title}</strong>
+          <ol class="sequence-list ${submitted ? 'submitted-order' : 'correct-order'}" aria-label="${title}">${ids.map((id, index) => {
+            const misplaced = submitted && id !== key[index];
+            const hint = misplaced ? `<small class="option-status">× Правильное место · ${key.indexOf(id) + 1}</small>` : '';
+            return `<li class="sequence-row ${misplaced ? 'is-wrong' : submitted ? '' : 'is-correct'}" data-item-id="${esc(id)}">
+              <span class="option-key" aria-hidden="true">${index + 1}</span>
+              <span>${rich(byId.get(id)?.text)}${hint}</span></li>`;
+          }).join('')}</ol></section>`;
+      };
+      primary = `<div class="order-solution" style="--steps:${key.length}">${orderList(key, false)}${compare ? orderList(draft, true) : ''}</div>`;
     } else if (q.type === 'open') {
       const model = summary(q, mode);
       primary = `<div class="answer model-answer"><strong>Эталон ответа</strong>
@@ -2204,7 +2224,8 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
     } else if (discrepancy || q.formulaNote) {
       note = `<details class="note"><summary>Примечание к оригиналу</summary><p>${esc(discrepancy?.description || q.formulaNote)}</p></details>`;
     }
-    const explanation = !discrepancy && q.type !== 'open' && q.explanation ?
+    const onlyPdfNumbers = q.type === 'sequence' && /^Правильная последовательность: [0-9 →.]+$/.test(q.explanation);
+    const explanation = !onlyPdfNumbers && !discrepancy && q.type !== 'open' && q.explanation ?
       `<details class="explanation"><summary>${q.type === 'numeric' ? 'Решение' : 'Объяснение'}</summary><p>${rich(q.explanation)}</p></details>` : '';
     return `${note}${explanation}${proof(q)}`;
   }
