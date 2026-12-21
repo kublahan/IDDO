@@ -41,6 +41,8 @@ button:hover:not(:disabled),button[aria-pressed=true]:not(.option-item),.is-sele
 .quiet,header .link,small,.size,.index,.arrow,.eyebrow,.field-label,.subnav{color:var(--muted)}
 small,.size,.field-label,.eyebrow{display:block;font-size:15px;font-weight:400}
 .subjects{border-top:1px solid var(--border)}
+.final-test{width:100%;text-align:left;margin-bottom:16px;padding:13px 18px;background:var(--soft);color:var(--accent);border-color:transparent;font-size:18px}
+.final-test small{font-weight:400}
 .subject{display:grid;grid-template-columns:36px 1fr auto 24px;align-items:center;text-align:left;width:100%;column-gap:16px;background:none;border:0;border-bottom:1px solid var(--border);border-radius:0;min-height:clamp(55px,7.4vh,78px);padding:9px 12px}
 .subject-title{font-size:18px;font-weight:550}
 .index{font-size:14px;font-variant-numeric:tabular-nums}
@@ -1663,6 +1665,20 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (ExamChecker, ExamSRS) {
   'use strict';
 
+  const finalCounts = {iiit:5, timp:5, ir:3, iya:2, vm:1, laiag:1, ma:1, org:1, pd:1};
+
+  function finalQuestions(questions, settings, rng) {
+    if (!['regular', 'exam'].includes(settings.mode)) return [];
+    if (settings.onlyIds) return questions.filter(q => settings.onlyIds.includes(q.id));
+    const selected = [];
+    for (const [subject, count] of Object.entries(finalCounts)) {
+      const pool = questions.filter(q => q.subject === subject);
+      if (pool.length < count) return [];
+      selected.push(...ExamChecker.shuffleArray(pool, rng).slice(0, count));
+    }
+    return selected;
+  }
+
   function filterQuestions(allQuestions, settings, progressMap) {
     const requested = settings.subjectIds || [];
     if (!Array.isArray(requested) || requested.length > 1 || (!requested.length && new Set(allQuestions.map(q => q.subject)).size !== 1)) return [];
@@ -1686,7 +1702,9 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
   function createSession(allQuestions, settings, state, rng) {
     const now = Date.now();
     const mode = settings.mode || 'regular';
-    const pool = filterQuestions(allQuestions, settings, state.progress || {});
+    const isFinal = settings.subjectIds?.length === 1 && settings.subjectIds[0] === 'final';
+    const pool = isFinal ? finalQuestions(allQuestions, settings, rng)
+      : filterQuestions(allQuestions, settings, state.progress || {});
 
     if (pool.length === 0) {
       return null;
@@ -1699,7 +1717,9 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
     const randomized = ExamChecker.shuffleArray(pool, rng);
     const practice = ['regular', 'smart', 'mistakes'].includes(mode);
     let ordered;
-    if (settings.order === 'original') {
+    if (isFinal) {
+      ordered = randomized;
+    } else if (settings.order === 'original') {
       ordered = pool.slice(0, limit);
     } else if (practice) {
       ordered = ExamSRS.buildSmartQueue(randomized, state.progress || {}, { limit, now });
@@ -1718,7 +1738,7 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
     return {
       id: 'sess_' + now + '_' + Math.random().toString(36).slice(2, 7),
       mode,
-      subjectIds: [ordered[0].subject],
+      subjectIds: [isFinal ? 'final' : ordered[0].subject],
       settings: Object.assign({}, settings, { shuffleOptions: shuffleOpts }),
       startedAt: now,
       finishedAt: null,
@@ -1792,7 +1812,8 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
       });
     }
 
-    const requeuedAt = session.mode !== 'exam'
+    const fixedTest = session.subjectIds[0] === 'final' && !session.settings.onlyIds;
+    const requeuedAt = session.mode !== 'exam' && !fixedTest
       ? updateRetryQueue(session, question, isCorrect, cfg, rng)
       : null;
 
@@ -1928,14 +1949,16 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
     const retryResults = results.filter((r) => r.isRetry && !r.skipped);
     const retryCorrect = retryResults.filter((r) => r.isCorrect).length;
     const wrongEntries = results.filter((r) => !r.isCorrect && !r.skipped);
+    const primaryTotal = session.subjectIds?.[0]==='final' && !session.settings.onlyIds
+      ? session.queue.length : primaryResults.length;
 
     return {
       totalInQueue: session.queue.length,
       totalAnswered,
       skipped,
-      primaryTotal: primaryResults.length,
+      primaryTotal,
       primaryCorrect,
-      primaryPercent: primaryResults.length > 0 ? Math.round((primaryCorrect / primaryResults.length) * 100) : 0,
+      primaryPercent: primaryTotal > 0 ? Math.round((primaryCorrect / primaryTotal) * 100) : 0,
       retryTotal: retryResults.length,
       retryCorrect,
       wrongCount: wrongEntries.length,
@@ -2096,6 +2119,8 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
   const keyboardHint = '<small class="shortcut">1–9 для выбора · Enter для перехода</small>';
   function renderHome(ctx) {
     return `<h1>Выберите дисциплину</h1>
+      ${button('open-setup',`<span>Итоговый тест<small>20 вопросов из 9 дисциплин</small></span>
+        <span>${ctx.state.sessions.final?'Продолжить ':''}›</span>`,'data-subject="final"','line final-test')}
       <div class="subjects">${ctx.subjects.map(s=>{
         const saved=ctx.state.sessions[s.id];
         const stat=ExamStats.computeSubjectStats(ctx.questions.filter(q=>q.subject===s.id),ctx.state.progress);
@@ -2108,6 +2133,15 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
   }
   function renderSetup(ctx,s,qs) {
     const d=ctx.setupDraft, saved=ctx.state.sessions[s.id];
+    if(s.id==='final'){
+      return `<h1>Итоговый тест</h1>
+        <p>20 вопросов в случайном порядке. По 5 из информатики и программирования, 3 из истории, 2 из английского и по одному из остальных дисциплин.</p>
+        ${saved?`<div class="resume">${button('resume-session',saved.finished?'Завершить самопроверку':'Продолжить · '+(saved.currentIndex+1)+' из '+saved.queue.length,'','primary')}
+          <small>Новый тест заменит сохранённую попытку итогового теста.</small></div>`:''}
+        <h2>Режим</h2>
+        ${['regular','exam'].map(k=>button('setup-set-mode',`<span class="radio"></span><span>${modes[k][0]}<small>${k==='regular'?'Сразу увидите результат и правильный ответ.':modes[k][1]}</small></span>`,`data-mode="${k}" aria-pressed="${d.mode===k}"`,'mode')).join('')}
+        ${button('start-configured-session',d.mode==='exam'?'Начать экзамен':'Начать тренировку','','primary start')}`;
+    }
     const available=ExamSession.filterQuestions(qs,d,ctx.state.progress).length;
     const errors = qs.some(q => ExamSRS.needsMistakeReview(ctx.state.progress[q.id]));
     const choices=[10,20,30,50].filter(n=>n<available);
@@ -2244,7 +2278,7 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
       revealed?button('open-self-grade','Ошибся','data-ok="false"')+go('open-self-grade','Ответил верно','data-ok="true"'):
       exam?go('exam-submit-next',last?'Завершить экзамен':'Далее'):go('check-answer',q.type==='open'||missing?'Сравнить ответ':'Проверить ответ');
     const hints={multiple:'Выберите несколько ответов',single:'Выберите один ответ',matching:'Подберите пары',sequence:'Расставьте по порядку',numeric:'Введите число',fill_blank:'Заполните пропуск',open:'Развёрнутый ответ'};
-    return `<div class="line"><b>${s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
+    return `<div class="line"><b>${s.id==='final'?esc(ctx.subjectById.get(q.subject).title):s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
       <progress value="${a.queue.slice(0,a.currentIndex+1).filter(x=>!x.isRetry).length}" max="${total}"></progress>
       <div class="line"><span class="eyebrow">${key==="verified"?"Альтернативный ключ · ":""}${number} · ${flash?'Карточка':hints[q.type]}</span>
       ${button('toggle-flag',ctx.state.progress[q.id]?.flagged?'★':'☆',`aria-label="Отметить" data-qid="${q.id}"`,'star')}</div>
@@ -2284,7 +2318,7 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
       ${r.retryTotal?`<p>При повторении верно · ${r.retryCorrect} из ${r.retryTotal}</p>`:''}
       ${a.queue.filter(x=>!x.isRetry).length>first.length?`<p>Без ответа осталось · ${a.queue.filter(x=>!x.isRetry).length-first.length}</p>`:''}
       <div class="row">${left.length?button('retry','Повторить ошибки · '+left.length,'','primary'):''}
-      ${button('open-setup','Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
+      ${button('open-setup',s.id==='final'?'Новый тест':'Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
       <h2>Разбор ответов</h2>${first.sort((x,y)=>Number(x.isCorrect)-Number(y.isCorrect)).map(x=>{
         const q=ctx.questionById.get(x.questionId);
         const user=x.userAnswer?.selection??x.userAnswer;
@@ -2350,6 +2384,7 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
     const subjects = data.subjects || [];
     const questions = data.questions || [];
     const subjectById = new Map(subjects.map((s) => [s.id, s]));
+    subjectById.set('final', {id:'final', title:'Итоговый тест'});
     const questionById = new Map(questions.map((q) => [q.id, q]));
 
     const storage = root.ExamStorage.createStorageManager();
@@ -2406,8 +2441,11 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
       ctx.state.activeSession=null;
       for(const a of Object.values(saved)){
         if(!Array.isArray(a?.queue)||!a.queue.length||!a.settings||!Array.isArray(a.results)) continue;
-        const sid=questionById.get(a.queue[0]?.questionId)?.subject;
-        if(!sid||a.queue.some(i=>questionById.get(i?.questionId)?.subject!==sid)||!a.queue[a.currentIndex]) continue;
+        const sid=a.subjectIds?.[0]==='final'?'final':questionById.get(a.queue[0]?.questionId)?.subject;
+        if(!sid||!a.queue[a.currentIndex]||a.queue.some(i=>{
+          const q=questionById.get(i?.questionId);
+          return !q || (sid!=='final' && q.subject!==sid);
+        })) continue;
         a.subjectIds=[sid];
         a.settings.subjectIds=[sid];
         a.settings.keyMode ||= ctx.state.answerKeyMode;
@@ -2483,7 +2521,7 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
       const newPage=ctx.lastView!==ctx.view || ctx.lastIndex!==ctx.session?.currentIndex;
       ctx.lastView=ctx.view;
       ctx.lastIndex=ctx.session?.currentIndex;
-      if (ctx.view==='setup'){
+      if (ctx.view==='setup' && ctx.setupDraft.subjectIds[0]!=='final'){
         const d=ctx.setupDraft;
         const max=root.ExamSession.filterQuestions(questions,d,ctx.state.progress).length;
         if(+d.count>=max&&max>0)d.count='all';
@@ -2544,7 +2582,7 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
         const sid=btn.dataset.subject;
         if(!subjectById.has(sid))return;
         ctx.session=null;
-        ctx.setupDraft = { subjectIds: [sid], mode: 'regular', count: '10' };
+        ctx.setupDraft = { subjectIds: [sid], mode: 'regular', count: sid==='final'?'20':'10' };
         ctx.view='setup';
         render();return;
       }
@@ -2576,7 +2614,7 @@ window.EXAM_DATA = {"proofs":{"ir-001":"UklGRmI3AABXRUJQVlA4TFU3AAAvMcRMAP8nJEjw
       }
       if (action === 'start-configured-session') {
         const field=document.getElementById('setup-custom-count');
-        if((field.value||!ctx.setupDraft.count)&&!field.reportValidity())return;
+        if(field&&(field.value||!ctx.setupDraft.count)&&!field.reportValidity())return;
         startSessionWithSettings({ ...ctx.setupDraft });
         return;
       }
