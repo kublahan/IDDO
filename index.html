@@ -41,6 +41,12 @@ button:hover:not(:disabled),button[aria-pressed=true]:not(.option-item),.is-sele
 .quiet,header .link,small,.size,.index,.arrow,.eyebrow,.field-label,.subnav{color:var(--muted)}
 small,.size,.field-label,.eyebrow{display:block;font-size:15px;font-weight:400}
 .subjects{border-top:1px solid var(--border)}
+.coverage-link{width:100%;text-align:left;padding:12px 18px;margin-bottom:12px}
+.coverage-link progress{margin:8px 0}
+.coverage-controls select{flex:1 1 220px}
+.coverage .start{margin-top:14px}
+.coverage article .prompt{font-size:18px;font-weight:450;margin:6px 0}
+.coverage article details{margin:0}
 .final-test{width:100%;text-align:left;margin-bottom:16px;padding:13px 18px;background:var(--soft);color:var(--accent);border-color:transparent;font-size:18px}
 .final-test small{font-weight:400}
 .test-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:10px;margin-bottom:16px}
@@ -247,6 +253,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       version: SCHEMA_VERSION,
       theme: 'light',
       sessions: {},
+      finalHistory: {},
       answerKeyMode: 'source', // 'verified' | 'source'
       srsConfig: Object.assign({}, DEFAULT_SRS_CONFIG),
       progress: {}, // questionId -> record
@@ -281,6 +288,12 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     });
 
 
+    for(const [id,entry] of Object.entries(raw.finalHistory || {})){
+      if(/^[a-z]+-\d+$/.test(id) && Number.isSafeInteger(entry?.times) && entry.times>0 &&
+         Number.isSafeInteger(entry.last) && entry.last>0){
+        state.finalHistory[id]={times:entry.times,last:entry.last};
+      }
+    }
     if (raw.progress && typeof raw.progress === 'object' && !Array.isArray(raw.progress)) {
       const cleanProgress = {};
       for (const [qid, rec] of Object.entries(raw.progress)) {
@@ -1622,10 +1635,23 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     };
   }
 
-  function resetSubjectProgress(state, subjectId, allQuestions) {
+  // Variant questions refer to the same bank IDs. Separate explanations never add a question.
+  function bankProgress(progress, papers) {
+    const records={...progress};
+    for(const paper of papers) for(const q of paper.items){
+      const rec=progress[q.id], prev=records[q.proofId];
+      if(!q.previousId && rec?.attempts && (!prev?.attempts || rec.lastAnswerAt>prev.lastAnswerAt)){
+        records[q.proofId]=rec;
+      }
+    }
+    return records;
+  }
+
+  function resetSubjectProgress(state, subjectId, allQuestions, papers=[]) {
     const idsToDelete = new Set(
       allQuestions.filter((q) => q.subject === subjectId).map((q) => q.id)
     );
+    for(const p of papers)for(const q of p.items)if(idsToDelete.has(q.proofId))idsToDelete.add(q.id);
     const nextProgress = {};
     for (const [qid, rec] of Object.entries(state.progress || {})) {
       if (!idsToDelete.has(qid) && rec.subject !== subjectId) {
@@ -1641,6 +1667,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     }
     return Object.assign({}, state, {
       progress: nextProgress,
+      finalHistory: Object.fromEntries(Object.entries(state.finalHistory || {}).filter(([id])=>!idsToDelete.has(id))),
       mistakesHistory: nextHistory,
       activeSession: nextActive,
       updatedAt: Date.now()
@@ -1650,6 +1677,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   function resetAllProgress(state) {
     return Object.assign({}, state, {
       progress: {},
+      finalHistory: {},
       mistakesHistory: [],
       activeSession: null,
       updatedAt: Date.now()
@@ -1657,6 +1685,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   }
 
   return {
+    bankProgress,
     computeSubjectStats,
     computeGlobalStats,
     resetSubjectProgress,
@@ -1678,18 +1707,43 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (ExamChecker, ExamSRS) {
   'use strict';
 
-  const finalCounts = {iiit:5, timp:5, ir:3, iya:2, vm:1, laiag:1, ma:1, org:1, pd:1};
-
-  function finalQuestions(questions, settings, rng) {
+  function finalQuestions(questions, settings, history, round, rng, progress) {
     if (!['regular', 'exam'].includes(settings.mode)) return [];
     if (settings.onlyIds) return questions.filter(q => settings.onlyIds.includes(q.id));
-    const selected = [];
-    for (const [subject, count] of Object.entries(finalCounts)) {
-      const pool = questions.filter(q => q.subject === subject);
-      if (pool.length < count) return [];
-      selected.push(...ExamChecker.shuffleArray(pool, rng).slice(0, count));
+    const groups = new Map();
+    for (const q of questions) {
+      if (!groups.has(q.subject)) groups.set(q.subject, []);
+      groups.get(q.subject).push(q);
     }
-    return selected;
+    if (groups.size !== 9) return [];
+    const pools = ExamChecker.shuffleArray([...groups.values()], rng);
+    // Shuffle before stable sorting so equally eligible questions have equal chances.
+    const recent = q => (history[q.id]?.last ?? -Infinity) >= round - 4;
+    const times = q => history[q.id]?.times || 0;
+    const ranked = pools.map(pool => ExamChecker.shuffleArray(pool, rng).sort((a,b) =>
+      times(a)-times(b) || Number(recent(a))-Number(recent(b)) ||
+      Number(!!progress[a.id]?.attempts)-Number(!!progress[b.id]?.attempts)));
+    if (ranked.some(pool => pool.length < 3)) return [];
+    // Give the extra slots to random subjects that can still offer a new question.
+    ranked.sort((a,b) => Number(!!times(a[2])) - Number(!!times(b[2])));
+    return ranked.flatMap((pool,i)=>pool.slice(0,i<2?3:2));
+  }
+
+  function nextFinalRound(history) {
+    return 1 + Math.max(0,...Object.values(history).map(entry=>entry.last));
+  }
+
+  function rememberFinalQuestions(session,state) {
+    if (session.subjectIds[0]!=='final' || session.settings.onlyIds) return;
+    const history=state.finalHistory ||= {};
+    session.finalRound ??= nextFinalRound(history);
+    // A saved pre-update test can already be partway through its queue.
+    const end=Math.min(session.currentIndex+1,session.queue.length);
+    for(let i=session.recordedUntil || 0;i<end;i++){
+      const id=session.queue[i].questionId;
+      history[id]={times:(history[id]?.times || 0)+1,last:session.finalRound};
+    }
+    session.recordedUntil=end;
   }
 
   function filterQuestions(allQuestions, settings, progressMap) {
@@ -1716,7 +1770,11 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const now = Date.now();
     const mode = settings.mode || 'regular';
     const isFinal = settings.subjectIds?.length === 1 && settings.subjectIds[0] === 'final';
-    const pool = isFinal ? finalQuestions(allQuestions, settings, rng)
+    const history=state.finalHistory || {};
+    const finalRound=isFinal && !settings.onlyIds ? nextFinalRound(history) : undefined;
+    const coverage=settings.subjectIds?.[0]==='coverage';
+    const pool = isFinal ? finalQuestions(allQuestions, settings, history, finalRound, rng,state.progress || {})
+      : coverage ? allQuestions.filter(q=>settings.onlyIds?.includes(q.id))
       : filterQuestions(allQuestions, settings, state.progress || {});
 
     if (pool.length === 0) {
@@ -1732,8 +1790,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     let ordered;
     if (pool[0].number && !isFinal) {
       ordered = pool;
-    } else if (isFinal) {
-      ordered = randomized;
+    } else if (isFinal || coverage) {
+      ordered = coverage ? randomized.slice(0,limit) : randomized;
     } else if (settings.order === 'original') {
       ordered = pool.slice(0, limit);
     } else if (practice) {
@@ -1753,7 +1811,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     return {
       id: 'sess_' + now + '_' + Math.random().toString(36).slice(2, 7),
       mode,
-      subjectIds: [isFinal ? 'final' : ordered[0].subject],
+      finalRound,
+      subjectIds: [isFinal || coverage ? settings.subjectIds[0] : ordered[0].subject],
       settings: Object.assign({}, settings, { shuffleOptions: shuffleOpts }),
       startedAt: now,
       finishedAt: null,
@@ -1986,6 +2045,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   return {
     filterQuestions,
     createSession,
+    rememberFinalQuestions,
     getCurrentItem,
     submitAnswer,
     skipCurrent,
@@ -2132,8 +2192,50 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   const nav = (view,label) => button('nav',label,`data-view="${view}"`,'link');
   const summary = ExamChecker.formatCorrectAnswerSummary;
   const keyboardHint = '<small class="shortcut">1–9 для выбора · Enter для перехода</small>';
+  function coverageQuestions(ctx,records=ExamStats.bankProgress(ctx.state.progress,ctx.papers)){
+    const {subject,status}=ctx.coverage;
+    return ctx.questions.filter(q=>{
+      if(subject!=='all'&&q.subject!==subject)return false;
+      const rec=records[q.id];
+      if(status==='new')return !rec?.attempts;
+      if(status==='passed')return rec?.attempts>0;
+      if(status==='learning')return rec?.attempts>0&&!ExamSRS.isMastered(rec);
+      return ExamSRS.isMastered(rec);
+    });
+  }
+  function renderCoverage(ctx){
+    const records=ExamStats.bankProgress(ctx.state.progress,ctx.papers);
+    const {subject,status}=ctx.coverage;
+    const pool=ctx.questions.filter(q=>subject==='all'||q.subject===subject);
+    const {passedUnique:done,mastered,total}=ExamStats.computeSubjectStats(pool,records);
+    const list=coverageQuestions(ctx,records), saved=ctx.state.sessions.coverage;
+    const pages=Math.ceil(list.length/20), page=Math.max(0,Math.min(ctx.coverage.page,pages-1));
+    const option=(id,title,current)=>`<option value="${id}" ${id===current?'selected':''}>${esc(title)}</option>`;
+    const labels={new:'Не пройдены',passed:'Пройдены',learning:'Нужно закрепить',mastered:'Освоены'};
+    return `<h1>Общий прогресс</h1>
+      <div class="line"><strong>Пройдено ${done} из ${total}</strong><b>${Math.round(100*done/total)}%</b></div>
+      <progress value="${done}" max="${total}"></progress>
+      <small>Осталось ${total-done} · Нужно закрепить ${done-mastered} · Освоено ${mastered}</small>
+      <p>Пройденные вопросы — те, на которые вы ответили хотя бы раз. Для освоения нужно несколько уверенных ответов подряд.</p>
+      <div class="row coverage-controls">
+      <select id="coverage-subject" aria-label="Дисциплина">${option('all','Все дисциплины',subject)}${ctx.subjects.map(s=>option(s.id,s.title,subject)).join('')}</select>
+      <select id="coverage-status" aria-label="Статус вопроса">${Object.entries(labels).map(([id,title])=>option(id,title,status)).join('')}</select></div>
+      ${saved?`<div class="resume">${button('resume-session','Продолжить тренировку · '+(saved.currentIndex+1)+' из '+saved.queue.length,'','primary')}<small>Новая тренировка заменит текущую в этом разделе.</small></div>`:''}
+      ${list.length?button('study-remaining',(status==='new'?'Пройти новые':'Повторить')+' · '+countLabel(Math.min(list.length,20)),'',saved?'start':'primary start'):''}
+      <h2>${labels[status]} · ${list.length}</h2>
+      ${!list.length?(status==='new'?'Все вопросы пройдены.':'В этой группе пока нет вопросов.'):''}
+      ${list.slice(page*20,page*20+20).map(q=>`<article data-bank-id="${q.id}">
+        <small>${esc(ctx.subjectById.get(q.subject).title)} · № ${Number(q.id.slice(-3))} · ${!records[q.id]?.attempts?'Не пройден':ExamSRS.isMastered(records[q.id])?'Освоен':'Нужно закрепить'}</small>
+        ${prompt(q)}${q.leftItems||q.sequenceItems?itemsPreview(q):''}<details><summary>Показать ответ</summary>${renderSolution(q,ExamChecker.prepareQuestionView(q,false),null,'source')}${renderAnswerNotes(q)}</details></article>`).join('')}
+      ${pages>1?`<div class="line">${button('coverage-page','Назад',`data-page="${page-1}" ${page?'':'disabled'}`)}<small>${page+1} из ${pages}</small>${button('coverage-page','Далее',`data-page="${page+1}" ${page+1===pages?'disabled':''}`)}</div>`:''}`;
+  }
   function renderHome(ctx) {
+    const records=ExamStats.bankProgress(ctx.state.progress,ctx.papers);
+    const doneTotal=ctx.questions.filter(q=>records[q.id]?.attempts>0).length;
     return `<h1>Выберите дисциплину</h1>
+      ${button('open-setup',`<span class="line"><span>Общий прогресс</span><span>${doneTotal} из ${ctx.questions.length} ›</span></span>
+        <progress value="${doneTotal}" max="${ctx.questions.length}"></progress>
+        <small>${ctx.state.sessions.coverage?'Продолжить тренировку':doneTotal===ctx.questions.length?'Все вопросы пройдены':'Осталось пройти · '+(ctx.questions.length-doneTotal)}</small>`,'data-subject="coverage"','coverage-link')}
       <div class="test-links">
       ${button('open-setup',`<span>Итоговый тест<small>20 вопросов из 9 дисциплин</small></span>
         <span>${ctx.state.sessions.final?'Продолжить ':''}›</span>`,'data-subject="final"','line final-test')}
@@ -2142,7 +2244,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       </div>
       <div class="subjects">${ctx.subjects.map(s=>{
         const saved=ctx.state.sessions[s.id];
-        const stat=ExamStats.computeSubjectStats(ctx.questions.filter(q=>q.subject===s.id),ctx.state.progress);
+        const stat=ExamStats.computeSubjectStats(ctx.questions.filter(q=>q.subject===s.id),records);
         const done=stat.passedUnique;
         return button('open-setup',`<span class="index">${String(s.order).padStart(2,'0')}</span>
           <span class="subject-title">${esc(s.title)}</span>
@@ -2154,7 +2256,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const d=ctx.setupDraft, saved=ctx.state.sessions[s.id];
     if(s.id==='final'||s.items){
       return `<h1>${s.title}</h1>
-        <p>${s.items?`В тесте ${s.items.length} заданий в исходном порядке. В ${s.explanations} из них нужно обосновать предыдущий ответ. Сравните свои объяснения с примерами и оцените их самостоятельно.`:'20 вопросов в случайном порядке. По 5 из информатики и программирования, 3 из истории, 2 из английского и по одному из остальных дисциплин.'}</p>
+        <p>${s.items?`В тесте ${s.items.length} заданий в исходном порядке. В ${s.explanations} из них нужно обосновать предыдущий ответ. Сравните свои объяснения с примерами и оцените их самостоятельно.`:'20 вопросов в случайном порядке, по 2–3 из каждой дисциплины. Вопросы по предмету повторяются только после того, как вы увидите их все в итоговом тесте.'}</p>
         ${saved?`<div class="resume">${button('resume-session',saved.finished?'Завершить самопроверку':'Продолжить · '+(saved.currentIndex+1)+' из '+saved.queue.length,'','primary')}
           <small>Новый тест заменит сохранённую попытку в этом разделе.</small></div>`:''}
         <h2>Режим</h2>
@@ -2328,7 +2430,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       revealed?button('open-self-grade','Ошибся','data-ok="false"')+go('open-self-grade','Ответил верно','data-ok="true"'):
       exam?go('exam-submit-next',last?'Завершить экзамен':'Далее'):go('check-answer',q.type==='open'||missing?'Сравнить ответ':'Проверить ответ');
     const hints={multiple:q.number?'Выберите один или несколько ответов':'Выберите несколько ответов',single:'Выберите один ответ',matching:'Подберите пары',sequence:'Расставьте по порядку',numeric:'Введите число',fill_blank:'Заполните пропуск',open:'Развёрнутый ответ'};
-    return `<div class="line"><b>${s.id==='final'?esc(ctx.subjectById.get(q.subject).title):s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
+    return `<div class="line"><b>${['final','coverage'].includes(s.id)?esc(ctx.subjectById.get(q.subject).title):s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
       <progress value="${a.queue.slice(0,a.currentIndex+1).filter(x=>!x.isRetry).length}" max="${total}"></progress>
       <div class="line"><span class="eyebrow">${key==="verified"?"Альтернативный ключ · ":""}${number} · ${flash?'Карточка':hints[q.type]}</span>
       ${button('toggle-flag',ctx.state.progress[q.id]?.flagged?'★':'☆',`aria-label="Отметить" data-qid="${q.id}"`,'star')}</div>
@@ -2370,7 +2472,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       ${r.retryTotal?`<p>При повторении верно · ${r.retryCorrect} из ${r.retryTotal}</p>`:''}
       ${a.queue.filter(x=>!x.isRetry).length>first.length?`<p>Без ответа осталось · ${a.queue.filter(x=>!x.isRetry).length-first.length}</p>`:''}
       <div class="row">${left.length?button('retry','Повторить ошибки · '+left.length,'','primary'):''}
-      ${button('open-setup',(s.id==='final'||s.items)?'Новый тест':'Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
+      ${button('open-setup',s.id==='coverage'?'К общему прогрессу':(s.id==='final'||s.items)?'Новый тест':'Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
       <h2>Разбор ответов</h2>${first.sort((x,y)=>Number(x.isCorrect)-Number(y.isCorrect)).map(x=>{
         const q=ctx.questionById.get(x.questionId);
         const user=x.userAnswer?.selection??x.userAnswer;
@@ -2402,7 +2504,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       <details><summary>Показать ответ</summary>${renderSolution(q, ExamChecker.prepareQuestionView(q, false), null, 'source')}${renderAnswerNotes(q)}</details></article>`).join('')}`;
   }
   function renderStats(ctx,s,qs){
-    const r=ExamStats.computeSubjectStats(qs,ctx.state.progress);
+    const r=ExamStats.computeSubjectStats(qs,ExamStats.bankProgress(ctx.state.progress,ctx.papers));
     return `<small>${s.title}</small><h1>Статистика</h1>
       <p>Пройдено ${r.passedUnique} из ${r.total} · Освоено ${r.mastered} · Пора повторить ${r.dueCount}</p>
       <p>Верно с первой попытки · ${r.firstAttemptPercent==null?'—':r.firstAttemptPercent+'%'}</p>
@@ -2412,7 +2514,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   function renderApp(ctx){
     const s=ctx.subjectById.get(ctx.setupDraft.subjectIds[0]);
     const qs=s?ctx.questions.filter(q=>q.subject===s.id):[];
-    const views={home:renderHome,setup:renderSetup,session:renderSession,summary:renderSummary,settings:renderSettings,bank:renderBank,stats:renderStats};
+    const views={home:renderHome,coverage:renderCoverage,setup:renderSetup,session:renderSession,summary:renderSummary,settings:renderSettings,bank:renderBank,stats:renderStats};
     const dark=ctx.state.theme==='dark', session=ctx.view==='session';
     return `<header><div class="line"><button class="brand" data-action="nav" data-view="home"><svg viewBox="0 0 32 32" width="31" height="31" aria-hidden="true"><path fill="currentColor" d="M2 5Q9 3 15 8V28Q9 23 2 25ZM30 5Q23 3 17 8V28Q23 23 30 25Z"/></svg>ИДДО</button>
       <div class="row">${session?nav('home','Сохранить и выйти'):nav('settings','Настройки')}
@@ -2423,7 +2525,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       ${['bank','stats'].includes(ctx.view)?nav('setup','← К предмету'):session||ctx.view==='home'?'':nav('home','← Дисциплины')}
       ${views[ctx.view](ctx,s,qs)}</main>`;
   }
-  return {renderApp,remaining};
+  return {renderApp,remaining,coverageQuestions};
 });
 
 
@@ -2437,6 +2539,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const questions = data.questions || [];
     const subjectById = new Map(subjects.map((s) => [s.id, s]));
     subjectById.set('final', {id:'final', title:'Итоговый тест'});
+    subjectById.set('coverage', {id:'coverage', title:'Общий прогресс'});
     const papers = [data.variant1,data.variant2].map((items,index)=>({
       id:items[0].subject,title:'Вариант '+(index+1),items,
       explanations:items.filter(q=>q.previousId).length
@@ -2456,6 +2559,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       storageAvailable: storage.isStorageAvailable(),
       state,
       view: 'home',
+      coverage:{subject:'all',status:'new',page:0},
       session: null,
       draftAnswer: null,
       flashMessage: null,
@@ -2499,10 +2603,11 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       ctx.state.activeSession=null;
       for(const a of Object.values(saved)){
         if(!Array.isArray(a?.queue)||!a.queue.length||!a.settings||!Array.isArray(a.results)) continue;
-        const sid=a.subjectIds?.[0]==='final'?'final':questionById.get(a.queue[0]?.questionId)?.subject;
+        const mixed=['final','coverage'].includes(a.subjectIds?.[0]);
+        const sid=mixed?a.subjectIds[0]:questionById.get(a.queue[0]?.questionId)?.subject;
         if(!sid||!a.queue[a.currentIndex]||a.queue.some(i=>{
           const q=questionById.get(i?.questionId);
-          return !q || (sid!=='final' && q.subject!==sid);
+          return !q || (mixed ? !!q.number : q.subject!==sid);
         })) continue;
         a.subjectIds=[sid];
         a.settings.subjectIds=[sid];
@@ -2523,6 +2628,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     function persist(){
       const a=ctx.session;
       if(a){
+        root.ExamSession.rememberFinalQuestions(a,ctx.state);
         a.draft=ctx.draftAnswer;
         const sid=a.subjectIds[0];
         if(!a.finished || a.results.some(x=>x.pendingSelfAssessment)) ctx.state.sessions[sid]=a;
@@ -2552,7 +2658,9 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     function startSessionWithSettings(settings) {
       if(settings.subjectIds.length!==1)return;
       settings.keyMode = 'source';
-      const sess = root.ExamSession.createSession(subjectById.get(settings.subjectIds[0])?.items || questions, settings, ctx.state);
+      const selection=settings.subjectIds[0]==='final'
+        ? {...ctx.state,progress:root.ExamStats.bankProgress(ctx.state.progress,papers)} : ctx.state;
+      const sess = root.ExamSession.createSession(subjectById.get(settings.subjectIds[0])?.items || questions, settings, selection);
       if (!sess) {
         ctx.flashMessage = {
           kind: 'error',
@@ -2637,12 +2745,21 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         return;
       }
 
+      if(action==='coverage-page'){
+        ctx.coverage.page=Number(btn.dataset.page);
+        render();window.scrollTo(0,0);return;
+      }
+      if(action==='study-remaining'){
+        const ids=root.ExamUI.coverageQuestions(ctx).map(q=>q.id);
+        if(ids.length)startSessionWithSettings({subjectIds:['coverage'],mode:'regular',onlyIds:ids,count:20});
+        return;
+      }
       if(action==='open-setup'){
         const sid=btn.dataset.subject;
         if(!subjectById.has(sid))return;
         ctx.session=null;
         ctx.setupDraft = { subjectIds: [sid], mode: 'regular', count: String(subjectById.get(sid).items?.length || (sid==='final'?20:10)) };
-        ctx.view='setup';
+        ctx.view=sid==='coverage'?'coverage':'setup';
         render();return;
       }
       if(action==='resume-session'){
@@ -2835,7 +2952,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         if (window.confirm(`Сбросить весь прогресс по дисциплине «${subj.title}»?`)) {
           delete ctx.state.sessions[sid];
           ctx.session=null;
-          ctx.state = root.ExamStats.resetSubjectProgress(ctx.state, sid, questions);
+          ctx.state = root.ExamStats.resetSubjectProgress(ctx.state, sid, questions, papers);
           persist();
           ctx.flashMessage = { kind: 'info', text: `Прогресс по дисциплине «${subj.title}» сброшен.` };
           render();
@@ -2859,6 +2976,11 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
 
     appEl.addEventListener('change', (e) => {
       const target = e.target;
+      if(target.id==='coverage-subject'||target.id==='coverage-status'){
+        ctx.coverage[target.id.slice(9)]=target.value;
+        ctx.coverage.page=0;
+        render();return;
+      }
       if (target.id === 'reset-discipline') {
         appEl.querySelector('[data-action="reset-subject"]').disabled = !subjectById.has(target.value);
         return;
