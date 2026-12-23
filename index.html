@@ -51,7 +51,7 @@ small,.size,.field-label,.eyebrow{display:block;font-size:15px;font-weight:400}
 .final-test small{font-weight:400}
 .test-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:10px;margin-bottom:16px}
 .test-links .final-test{margin:0}
-.test-links .final-test:first-child{grid-column:1/-1}
+.choice-stats .topic{padding:9px 0}
 .previous-answer{background:var(--soft);padding:12px 16px;border-radius:10px;margin:12px 0}
 .previous-answer p{margin-top:8px}
 .subject{display:grid;grid-template-columns:36px 1fr auto 24px;align-items:center;text-align:left;width:100%;column-gap:16px;background:none;border:0;border-bottom:1px solid var(--border);border-radius:0;min-height:clamp(55px,7.4vh,78px);padding:9px 12px}
@@ -254,6 +254,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       theme: 'light',
       sessions: {},
       finalHistory: {},
+      choiceHistory: {},
+      choiceScores: {},
       answerKeyMode: 'source', // 'verified' | 'source'
       srsConfig: Object.assign({}, DEFAULT_SRS_CONFIG),
       progress: {}, // questionId -> record
@@ -288,10 +290,16 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     });
 
 
-    for(const [id,entry] of Object.entries(raw.finalHistory || {})){
+    for(const [id,score] of Object.entries(raw.choiceScores || {})){
+      if(/^[a-z]+-\d+$/.test(id) && Number.isSafeInteger(score?.attempts) && score.attempts>0 &&
+         Number.isSafeInteger(score.correct) && score.correct>=0 && score.correct<=score.attempts){
+        state.choiceScores[id]={attempts:score.attempts,correct:score.correct};
+      }
+    }
+    for(const key of ['finalHistory','choiceHistory'])for(const [id,entry] of Object.entries(raw[key] || {})){
       if(/^[a-z]+-\d+$/.test(id) && Number.isSafeInteger(entry?.times) && entry.times>0 &&
          Number.isSafeInteger(entry.last) && entry.last>0){
-        state.finalHistory[id]={times:entry.times,last:entry.last};
+        state[key][id]={times:entry.times,last:entry.last};
       }
     }
     if (raw.progress && typeof raw.progress === 'object' && !Array.isArray(raw.progress)) {
@@ -1661,13 +1669,16 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const nextHistory = (state.mistakesHistory || []).filter(
       (m) => m.subject !== subjectId && !idsToDelete.has(m.questionId)
     );
+    const keep = records => Object.fromEntries(Object.entries(records || {}).filter(([id])=>!idsToDelete.has(id)));
     let nextActive = state.activeSession;
     if (nextActive && Array.isArray(nextActive.subjectIds) && nextActive.subjectIds.includes(subjectId)) {
       nextActive = null;
     }
     return Object.assign({}, state, {
       progress: nextProgress,
-      finalHistory: Object.fromEntries(Object.entries(state.finalHistory || {}).filter(([id])=>!idsToDelete.has(id))),
+      finalHistory: keep(state.finalHistory),
+      choiceHistory: keep(state.choiceHistory),
+      choiceScores: keep(state.choiceScores),
       mistakesHistory: nextHistory,
       activeSession: nextActive,
       updatedAt: Date.now()
@@ -1678,6 +1689,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     return Object.assign({}, state, {
       progress: {},
       finalHistory: {},
+      choiceHistory: {},
+      choiceScores: {},
       mistakesHistory: [],
       activeSession: null,
       updatedAt: Date.now()
@@ -1707,8 +1720,14 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (ExamChecker, ExamSRS) {
   'use strict';
 
+  const choiceTypes = ['single','multiple','matching','sequence'];
+  const isChoiceQuestion = q => choiceTypes.includes(q.type) && q.sourceDiscrepancy?.sourceKey!==null;
+  const isMixedTest = id => id==='final' || id==='choice';
+  const historyKey = id => id==='choice' ? 'choiceHistory' : 'finalHistory';
+
   function finalQuestions(questions, settings, history, round, rng, progress) {
     if (!['regular', 'exam'].includes(settings.mode)) return [];
+    if (settings.subjectIds[0]==='choice') questions=questions.filter(isChoiceQuestion);
     if (settings.onlyIds) return questions.filter(q => settings.onlyIds.includes(q.id));
     const groups = new Map();
     for (const q of questions) {
@@ -1734,8 +1753,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   }
 
   function rememberFinalQuestions(session,state) {
-    if (session.subjectIds[0]!=='final' || session.settings.onlyIds) return;
-    const history=state.finalHistory ||= {};
+    if (!isMixedTest(session.subjectIds[0]) || session.settings.onlyIds) return;
+    const history=state[historyKey(session.subjectIds[0])] ||= {};
     session.finalRound ??= nextFinalRound(history);
     // A saved pre-update test can already be partway through its queue.
     const end=Math.min(session.currentIndex+1,session.queue.length);
@@ -1769,8 +1788,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   function createSession(allQuestions, settings, state, rng) {
     const now = Date.now();
     const mode = settings.mode || 'regular';
-    const isFinal = settings.subjectIds?.length === 1 && settings.subjectIds[0] === 'final';
-    const history=state.finalHistory || {};
+    const isFinal = settings.subjectIds?.length === 1 && isMixedTest(settings.subjectIds[0]);
+    const history=state[historyKey(settings.subjectIds?.[0])] || {};
     const finalRound=isFinal && !settings.onlyIds ? nextFinalRound(history) : undefined;
     const coverage=settings.subjectIds?.[0]==='coverage';
     const pool = isFinal ? finalQuestions(allQuestions, settings, history, finalRound, rng,state.progress || {})
@@ -1886,7 +1905,13 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       });
     }
 
-    const fixedTest = question.number != null || (session.subjectIds[0] === 'final' && !session.settings.onlyIds);
+    if(session.subjectIds[0]==='choice'){
+      const scores=state.choiceScores || {};
+      const {attempts=0,correct=0}=scores[question.id] || {};
+      nextState.choiceScores={...scores,[question.id]:{attempts:attempts+1,correct:correct+Number(isCorrect)}};
+    }
+
+    const fixedTest = question.number != null || (isMixedTest(session.subjectIds[0]) && !session.settings.onlyIds);
     const requeuedAt = session.mode !== 'exam' && !fixedTest
       ? updateRetryQueue(session, question, isCorrect, cfg, rng)
       : null;
@@ -2023,7 +2048,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const retryResults = results.filter((r) => r.isRetry && !r.skipped);
     const retryCorrect = retryResults.filter((r) => r.isCorrect).length;
     const wrongEntries = results.filter((r) => !r.isCorrect && !r.skipped);
-    const primaryTotal = ['final','variant1','variant2'].includes(session.subjectIds?.[0]) && !session.settings.onlyIds
+    const primaryTotal = ['final','choice','variant1','variant2'].includes(session.subjectIds?.[0]) && !session.settings.onlyIds
       ? session.queue.length : primaryResults.length;
 
     return {
@@ -2043,6 +2068,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   }
 
   return {
+    choiceTypes, isChoiceQuestion, isMixedTest,
     filterQuestions,
     createSession,
     rememberFinalQuestions,
@@ -2192,10 +2218,13 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   const nav = (view,label) => button('nav',label,`data-view="${view}"`,'link');
   const summary = ExamChecker.formatCorrectAnswerSummary;
   const keyboardHint = '<small class="shortcut">1–9 для выбора · Enter для перехода</small>';
+  function coveragePool(ctx){
+    const {subject,type}=ctx.coverage;
+    return ctx.questions.filter(q=>(subject==='all'||q.subject===subject) && (type==='all'||q.type===type));
+  }
   function coverageQuestions(ctx,records=ExamStats.bankProgress(ctx.state.progress,ctx.papers)){
-    const {subject,status}=ctx.coverage;
-    return ctx.questions.filter(q=>{
-      if(subject!=='all'&&q.subject!==subject)return false;
+    const {status}=ctx.coverage;
+    return coveragePool(ctx).filter(q=>{
       const rec=records[q.id];
       if(status==='new')return !rec?.attempts;
       if(status==='passed')return rec?.attempts>0;
@@ -2206,24 +2235,25 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   function renderCoverage(ctx){
     const records=ExamStats.bankProgress(ctx.state.progress,ctx.papers);
     const {subject,status}=ctx.coverage;
-    const pool=ctx.questions.filter(q=>subject==='all'||q.subject===subject);
+    const pool=coveragePool(ctx);
     const {passedUnique:done,mastered,total}=ExamStats.computeSubjectStats(pool,records);
     const list=coverageQuestions(ctx,records), saved=ctx.state.sessions.coverage;
     const pages=Math.ceil(list.length/20), page=Math.max(0,Math.min(ctx.coverage.page,pages-1));
     const option=(id,title,current)=>`<option value="${id}" ${id===current?'selected':''}>${esc(title)}</option>`;
     const labels={new:'Не пройдены',passed:'Пройдены',learning:'Нужно закрепить',mastered:'Освоены'};
     return `<h1>Общий прогресс</h1>
-      <div class="line"><strong>Пройдено ${done} из ${total}</strong><b>${Math.round(100*done/total)}%</b></div>
-      <progress value="${done}" max="${total}"></progress>
+      <div class="line"><strong>Пройдено ${done} из ${total}</strong><b>${Math.round(100*done/(total||1))}%</b></div>
+      <progress value="${done}" max="${total||1}"></progress>
       <small>Осталось ${total-done} · Нужно закрепить ${done-mastered} · Освоено ${mastered}</small>
       <p>Пройденные вопросы — те, на которые вы ответили хотя бы раз. Для освоения нужно несколько уверенных ответов подряд.</p>
       <div class="row coverage-controls">
       <select id="coverage-subject" aria-label="Дисциплина">${option('all','Все дисциплины',subject)}${ctx.subjects.map(s=>option(s.id,s.title,subject)).join('')}</select>
+      <select id="coverage-type" aria-label="Тип задания">${option('all','Все типы заданий',ctx.coverage.type)}${Object.entries(TYPE_LABELS).map(([id,title])=>option(id,title,ctx.coverage.type)).join('')}</select>
       <select id="coverage-status" aria-label="Статус вопроса">${Object.entries(labels).map(([id,title])=>option(id,title,status)).join('')}</select></div>
       ${saved?`<div class="resume">${button('resume-session','Продолжить тренировку · '+(saved.currentIndex+1)+' из '+saved.queue.length,'','primary')}<small>Новая тренировка заменит текущую в этом разделе.</small></div>`:''}
       ${list.length?button('study-remaining',(status==='new'?'Пройти новые':'Повторить')+' · '+countLabel(Math.min(list.length,20)),'',saved?'start':'primary start'):''}
       <h2>${labels[status]} · ${list.length}</h2>
-      ${!list.length?(status==='new'?'Все вопросы пройдены.':'В этой группе пока нет вопросов.'):''}
+      ${!total?'В этой дисциплине нет заданий такого типа.':!list.length?(status==='new'?'Все вопросы пройдены.':'В этой группе пока нет вопросов.'):''}
       ${list.slice(page*20,page*20+20).map(q=>`<article data-bank-id="${q.id}">
         <small>${esc(ctx.subjectById.get(q.subject).title)} · № ${Number(q.id.slice(-3))} · ${!records[q.id]?.attempts?'Не пройден':ExamSRS.isMastered(records[q.id])?'Освоен':'Нужно закрепить'}</small>
         ${prompt(q)}${q.leftItems||q.sequenceItems?itemsPreview(q):''}<details><summary>Показать ответ</summary>${renderSolution(q,ExamChecker.prepareQuestionView(q,false),null,'source')}${renderAnswerNotes(q)}</details></article>`).join('')}
@@ -2239,6 +2269,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       <div class="test-links">
       ${button('open-setup',`<span>Итоговый тест<small>20 вопросов из 9 дисциплин</small></span>
         <span>${ctx.state.sessions.final?'Продолжить ':''}›</span>`,'data-subject="final"','line final-test')}
+      ${button('open-setup',`<span>Итоговый тест без ввода текста<small>20 вопросов · Выбор, соответствия и порядок</small></span>
+        <span>${ctx.state.sessions.choice?'Продолжить ':''}›</span>`,'data-subject="choice"','line final-test')}
       ${ctx.papers.map(p=>button('open-setup',`<span>${p.title}<small>${p.items.length} заданий с обоснованиями</small></span>
         <span>${ctx.state.sessions[p.id]?'Продолжить ':''}›</span>`,`data-subject="${p.id}"`,'line final-test')).join('')}
       </div>
@@ -2252,16 +2284,33 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
           ${done?`<progress value="${done}" max="${stat.total}"></progress>`:''}</span><span class="arrow">›</span>`,`data-subject="${s.id}"`,'subject');
       }).join('')}</div>`;
   }
+  function choiceStats(ctx){
+    const scores=ctx.state.choiceScores;
+    const pool=ctx.questions.filter(ExamSession.isChoiceQuestion);
+    const done=pool.filter(q=>scores[q.id]?.attempts).length;
+    return `<section class="choice-stats"><h2>Статистика этого теста</h2>
+      <strong>Пройдено ${done} из ${pool.length}</strong>
+      <progress value="${done}" max="${pool.length}"></progress>
+      ${ExamSession.choiceTypes.map(type=>{
+        const group=pool.filter(q=>q.type===type);
+        const answered=group.map(q=>scores[q.id]).filter(Boolean);
+        const attempts=answered.reduce((n,r)=>n+r.attempts,0);
+        const correct=answered.reduce((n,r)=>n+r.correct,0);
+        return `<div class="line topic"><span>${TYPE_LABELS[type]}<small>${attempts?'Верно · '+correct+' из '+attempts+' ('+Math.round(100*correct/attempts)+'%)':'Пока нет ответов'}</small></span><b>${answered.length}/${group.length}</b></div>`;
+      }).join('')}
+      <small>Каждый вопрос засчитывается один раз. Точность учитывает все ответы, включая повторные.</small></section>`;
+  }
   function renderSetup(ctx,s,qs) {
     const d=ctx.setupDraft, saved=ctx.state.sessions[s.id];
-    if(s.id==='final'||s.items){
+    if(ExamSession.isMixedTest(s.id)||s.items){
       return `<h1>${s.title}</h1>
-        <p>${s.items?`В тесте ${s.items.length} заданий в исходном порядке. В ${s.explanations} из них нужно обосновать предыдущий ответ. Сравните свои объяснения с примерами и оцените их самостоятельно.`:'20 вопросов в случайном порядке, по 2–3 из каждой дисциплины. Вопросы по предмету повторяются только после того, как вы увидите их все в итоговом тесте.'}</p>
+        <p>${s.id==='choice'?'20 вопросов, по 2–3 из каждой дисциплины. Выбирайте ответы, составляйте пары и расставляйте пункты по порядку. В каждом предмете сначала встретятся новые для этого теста задания.':s.items?`В тесте ${s.items.length} заданий в исходном порядке. В ${s.explanations} из них нужно обосновать предыдущий ответ. Сравните свои объяснения с примерами и оцените их самостоятельно.`:'20 вопросов в случайном порядке, по 2–3 из каждой дисциплины. Вопросы по предмету повторяются только после того, как вы увидите их все в итоговом тесте.'}</p>
         ${saved?`<div class="resume">${button('resume-session',saved.finished?'Завершить самопроверку':'Продолжить · '+(saved.currentIndex+1)+' из '+saved.queue.length,'','primary')}
           <small>Новый тест заменит сохранённую попытку в этом разделе.</small></div>`:''}
         <h2>Режим</h2>
         ${['regular','exam'].map(k=>button('setup-set-mode',`<span class="radio"></span><span>${modes[k][0]}<small>${k==='regular'?'Сразу увидите результат и правильный ответ.':modes[k][1]}</small></span>`,`data-mode="${k}" aria-pressed="${d.mode===k}"`,'mode')).join('')}
-        ${button('start-configured-session',d.mode==='exam'?'Начать экзамен':'Начать тренировку','','primary start')}`;
+        ${button('start-configured-session',d.mode==='exam'?'Начать экзамен':'Начать тренировку','','primary start')}
+        ${s.id==='choice'?choiceStats(ctx):''}`;
     }
     const available=ExamSession.filterQuestions(qs,d,ctx.state.progress).length;
     const errors = qs.some(q => ExamSRS.needsMistakeReview(ctx.state.progress[q.id]));
@@ -2430,8 +2479,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       revealed?button('open-self-grade','Ошибся','data-ok="false"')+go('open-self-grade','Ответил верно','data-ok="true"'):
       exam?go('exam-submit-next',last?'Завершить экзамен':'Далее'):go('check-answer',q.type==='open'||missing?'Сравнить ответ':'Проверить ответ');
     const hints={multiple:q.number?'Выберите один или несколько ответов':'Выберите несколько ответов',single:'Выберите один ответ',matching:'Подберите пары',sequence:'Расставьте по порядку',numeric:'Введите число',fill_blank:'Заполните пропуск',open:'Развёрнутый ответ'};
-    return `<div class="line"><b>${['final','coverage'].includes(s.id)?esc(ctx.subjectById.get(q.subject).title):s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
-      <progress value="${a.queue.slice(0,a.currentIndex+1).filter(x=>!x.isRetry).length}" max="${total}"></progress>
+    return `<div class="line"><b>${['final','choice','coverage'].includes(s.id)?esc(ctx.subjectById.get(q.subject).title):s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
+      <progress value="${a.queue.slice(0,a.currentIndex+1).filter(x=>!x.isRetry).length}" max="${total||1}"></progress>
       <div class="line"><span class="eyebrow">${key==="verified"?"Альтернативный ключ · ":""}${number} · ${flash?'Карточка':hints[q.type]}</span>
       ${button('toggle-flag',ctx.state.progress[q.id]?.flagged?'★':'☆',`aria-label="Отметить" data-qid="${q.id}"`,'star')}</div>
       ${previousAnswer(ctx,q)}
@@ -2472,7 +2521,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       ${r.retryTotal?`<p>При повторении верно · ${r.retryCorrect} из ${r.retryTotal}</p>`:''}
       ${a.queue.filter(x=>!x.isRetry).length>first.length?`<p>Без ответа осталось · ${a.queue.filter(x=>!x.isRetry).length-first.length}</p>`:''}
       <div class="row">${left.length?button('retry','Повторить ошибки · '+left.length,'','primary'):''}
-      ${button('open-setup',s.id==='coverage'?'К общему прогрессу':(s.id==='final'||s.items)?'Новый тест':'Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
+      ${button('open-setup',s.id==='coverage'?'К общему прогрессу':(ExamSession.isMixedTest(s.id)||s.items)?'Новый тест':'Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
+      ${s.id==='choice'?choiceStats(ctx):''}
       <h2>Разбор ответов</h2>${first.sort((x,y)=>Number(x.isCorrect)-Number(y.isCorrect)).map(x=>{
         const q=ctx.questionById.get(x.questionId);
         const user=x.userAnswer?.selection??x.userAnswer;
@@ -2539,6 +2589,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const questions = data.questions || [];
     const subjectById = new Map(subjects.map((s) => [s.id, s]));
     subjectById.set('final', {id:'final', title:'Итоговый тест'});
+    subjectById.set('choice', {id:'choice', title:'Итоговый тест без ввода текста'});
     subjectById.set('coverage', {id:'coverage', title:'Общий прогресс'});
     const papers = [data.variant1,data.variant2].map((items,index)=>({
       id:items[0].subject,title:'Вариант '+(index+1),items,
@@ -2559,7 +2610,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       storageAvailable: storage.isStorageAvailable(),
       state,
       view: 'home',
-      coverage:{subject:'all',status:'new',page:0},
+      coverage:{subject:'all',type:'all',status:'new',page:0},
       session: null,
       draftAnswer: null,
       flashMessage: null,
@@ -2603,7 +2654,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       ctx.state.activeSession=null;
       for(const a of Object.values(saved)){
         if(!Array.isArray(a?.queue)||!a.queue.length||!a.settings||!Array.isArray(a.results)) continue;
-        const mixed=['final','coverage'].includes(a.subjectIds?.[0]);
+        const mixed=['final','choice','coverage'].includes(a.subjectIds?.[0]);
         const sid=mixed?a.subjectIds[0]:questionById.get(a.queue[0]?.questionId)?.subject;
         if(!sid||!a.queue[a.currentIndex]||a.queue.some(i=>{
           const q=questionById.get(i?.questionId);
@@ -2658,7 +2709,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     function startSessionWithSettings(settings) {
       if(settings.subjectIds.length!==1)return;
       settings.keyMode = 'source';
-      const selection=settings.subjectIds[0]==='final'
+      const selection=root.ExamSession.isMixedTest(settings.subjectIds[0])
         ? {...ctx.state,progress:root.ExamStats.bankProgress(ctx.state.progress,papers)} : ctx.state;
       const sess = root.ExamSession.createSession(subjectById.get(settings.subjectIds[0])?.items || questions, settings, selection);
       if (!sess) {
@@ -2758,7 +2809,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         const sid=btn.dataset.subject;
         if(!subjectById.has(sid))return;
         ctx.session=null;
-        ctx.setupDraft = { subjectIds: [sid], mode: 'regular', count: String(subjectById.get(sid).items?.length || (sid==='final'?20:10)) };
+        ctx.setupDraft = { subjectIds: [sid], mode: 'regular', count: String(subjectById.get(sid).items?.length || (root.ExamSession.isMixedTest(sid)?20:10)) };
         ctx.view=sid==='coverage'?'coverage':'setup';
         render();return;
       }
@@ -2976,7 +3027,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
 
     appEl.addEventListener('change', (e) => {
       const target = e.target;
-      if(target.id==='coverage-subject'||target.id==='coverage-status'){
+      if(target.id==='coverage-type'||target.id==='coverage-subject'||target.id==='coverage-status'){
         ctx.coverage[target.id.slice(9)]=target.value;
         ctx.coverage.page=0;
         render();return;
