@@ -123,7 +123,7 @@ math{font-family:"Cambria Math",math;font-weight:400}
 pre{padding:18px;background:var(--soft);border-radius:10px;overflow:auto;font-size:16px}
 article,.topic,.summary>details{border-top:1px solid var(--border);padding:16px 0;margin:0}
 .bank>input{margin-bottom:16px}
-.library-links{display:grid;grid-template-columns:1.5fr 1fr;gap:10px;margin-bottom:12px}
+.library-links{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:10px;margin-bottom:12px}
 .library-links button:first-child{color:var(--accent)}
 .bank .line button,.folder article button{flex-shrink:0}
 .bank article .line,.folder article .line{align-items:baseline}
@@ -137,7 +137,7 @@ dialog h2{margin:0}
 dialog label{display:block;margin:12px 0}
 dialog .folder-check{padding:8px 0;border-bottom:1px solid var(--border)}
 dialog input[name=title]{margin:6px 0}
-@media(max-width:500px){.library-links button{padding:10px 6px;font-size:15px}.bank .line h1{font-size:26px}}
+@media(max-width:650px){.library-links{grid-template-columns:1fr 1fr}.library-links button:first-child{grid-column:1/-1}.library-links button{padding:10px 6px;font-size:15px}.bank .line h1{font-size:26px}}
 .score{gap:26px}
 .score strong{font:56px Georgia;color:var(--accent)}
 .summary>.row{margin:24px 0}
@@ -1815,7 +1815,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const isFinal = settings.subjectIds?.length === 1 && isMixedTest(settings.subjectIds[0]);
     const history=state[historyKey(settings.subjectIds?.[0])] || {};
     const finalRound=isFinal && !settings.onlyIds ? nextFinalRound(history) : undefined;
-    const coverage=settings.subjectIds?.[0]==='coverage'||settings.subjectIds?.[0]?.startsWith('folder-');
+    const coverage=settings.subjectIds?.[0]==='coverage'||/^(folder|shared)-/.test(settings.subjectIds?.[0]);
     const pool = isFinal ? finalQuestions(allQuestions, settings, history, finalRound, rng,state.progress || {})
       : coverage ? allQuestions.filter(q=>settings.onlyIds?.includes(q.id))
       : filterQuestions(allQuestions, settings, state.progress || {});
@@ -2354,7 +2354,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const doneTotal=ctx.questions.filter(q=>records[q.id]?.attempts>0).length;
     return `<h1>Выберите дисциплину</h1>
       <div class="library-links">${button('open-bank','Поиск по всем вопросам')}
-      ${button('nav','Мои папки · '+ctx.state.folders.length,'data-view="folders"')}</div>
+      ${button('nav','Мои папки · '+ctx.state.folders.length,'data-view="folders"')}${button('nav','Общие папки','data-view="shared"')}</div>
       ${button('open-setup',`<span class="line"><span>Общий прогресс</span><span>${doneTotal} из ${ctx.questions.length} ›</span></span>
         <progress value="${doneTotal}" max="${ctx.questions.length}"></progress>
         <small>${ctx.state.sessions.coverage?'Продолжить тренировку':doneTotal===ctx.questions.length?'Все вопросы пройдены':'Осталось пройти · '+(ctx.questions.length-doneTotal)}</small>`,'data-subject="coverage"','coverage-link')}
@@ -2635,7 +2635,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     return [...ids];
   }
   function saveLabel(ctx,q){
-    const target=ctx.state.folders.find(f=>f.id===ctx.bankFilter.folder);
+    const target=ctx.subjectById.get(ctx.bankFilter.folder)?.folder;
     if(target)return target.ids.includes(q.id)?'✓ Добавлено':'+ Добавить';
     const n=ctx.state.folders.filter(f=>f.ids.includes(q.id)).length;
     return n?'✓ В папках · '+n:'+ В папку';
@@ -2643,7 +2643,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   function bankCard(ctx,q,folder){
     return `<article data-bank-id="${q.id}"><div class="line">
       <small>${esc(ctx.subjectById.get(q.subject).title)} · № ${Number(q.id.slice(-3))} · ${TYPE_LABELS[q.type]}</small>
-      ${folder?button('remove-item','Убрать',`data-q="${q.id}"`,'link'):button('save-item',saveLabel(ctx,q),`data-q="${q.id}"`,'link')}
+      ${folder&&folder.shared&&!folder.mine&&!folder.added.includes(q.id)?'':folder?button('remove-item','Убрать',`data-q="${q.id}"`,'link'):button('save-item',saveLabel(ctx,q),`data-q="${q.id}"`,'link')}
       </div><small>${esc(q.topic)}</small>
       <div class="search-copy">${prompt(q)}${itemsPreview(q)}</div>
       <details><summary>Показать ответ</summary>${renderSolution(q,ExamChecker.prepareQuestionView(q,false),null,'source')}${renderAnswerNotes(q)}</details></article>`;
@@ -2670,23 +2670,41 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       <div class="line"><label><input type="checkbox" id="bank-discrepancies" ${f.onlyDiscrepancies?'checked':''}> С примечаниями</label>${button('bank-clear','Сбросить','','link')}</div>
       <div id="bank-results">${bankResults(ctx)}</div>`;
   }
+  function renderShared(ctx){
+    return `<h1>Общие папки</h1>
+      <p>Все участники видят папки и могут добавлять вопросы. Ваши ответы и статистика остаются на устройстве.</p>
+      ${ctx.cloudReady?button('create-shared','+ Создать общую папку','','primary'):
+        ctx.cloudError?`<p role="alert">Не удалось подключиться к Firebase. Проверьте интернет или попробуйте позже.</p>${button('reconnect','Повторить')}`:
+        '<p role="status">Загружаем папки…</p>'}
+      ${ctx.cloudReady&&!ctx.shared.length?'<p>Общих папок пока нет.</p>':''}
+      ${ctx.shared.map(f=>button('open-folder',`<span>${esc(f.name)}<small>${countLabel(f.ids.length)}${f.mine?' · Вы создали':''}${ctx.state.sessions[f.id]?' · Продолжить':''}</small></span>›`,`data-id="${f.id}"`,'line folder-link')).join('')}`;
+  }
   function renderFolders(ctx){
     return `<h1>Мои папки</h1><p>Папки доступны только в этом браузере на этом устройстве.</p>
-      <div class="row">${button('new-folder','+ Создать папку','','primary')}${button('open-bank','Найти вопросы')}</div>
+      <div class="row">${nav('shared','Общие папки')}${button('new-folder','+ Создать папку','','primary')}${button('open-bank','Найти вопросы')}</div>
       ${ctx.state.folders.length?'':'<p>Найдите вопрос и нажмите «+ В папку». Создать папку можно прямо из поиска.</p>'}
       ${ctx.state.folders.map(f=>button('open-folder',`<span>${esc(f.name)}<small>${countLabel(f.ids.length)}${ctx.state.sessions[f.id]?' · Продолжить':''}</small></span>›`,`data-id="${f.id}"`,'line folder-link')).join('')}`;
   }
   function renderFolder(ctx,s){
     const f=s.folder, saved=ctx.state.sessions[f.id];
-    return `<h1>${esc(f.name)}</h1>
-      <div class="row">${button('open-bank','+ Добавить вопросы',`data-folder="${f.id}"`)}${button('rename-folder','Переименовать','','link')}${button('delete-folder','Удалить папку','','quiet')}</div>
+    return `${f.shared?'<small>Общая папка</small>':''}<h1>${esc(f.name)}</h1>
+      <div class="row">${button('open-bank','+ Добавить вопросы',`data-folder="${f.id}"`)}${f.shared?button('share-link','Скопировать ссылку','','link'):''}${!f.shared||f.mine?button('rename-folder','Переименовать','','link')+button('delete-folder','Удалить папку','','quiet'):''}</div>
       <h2>${countLabel(f.ids.length)}</h2>
       ${saved?button('resume-session','Продолжить · '+Math.min(saved.currentIndex+1,saved.queue.length)+' из '+saved.queue.length,'','primary'):''}
       ${f.ids.length?`<div class="row folder-modes">${['regular','exam','flashcards'].map(mode=>button('study-folder',modes[mode][0],`data-mode="${mode}"`,mode==='regular'&&!saved?'primary':'')).join('')}</div>`:'Добавьте вопросы из поиска, чтобы начать тренировку.'}
-      ${f.ids.map(id=>bankCard(ctx,ctx.questionById.get(id),true)).join('')}`;
+      ${f.ids.map(id=>bankCard(ctx,ctx.questionById.get(id),f)).join('')}`;
+  }
+  function publicPicker(ctx){
+    if(!ctx.cloudReady)return ctx.cloudError?button('reconnect','Повторить подключение'):'<p>Загружаем папки…</p>';
+    if(!ctx.shared.length)return '<p>Создайте первую папку в разделе «Общие папки» на главной странице.</p>';
+    return `<p>Добавленный вопрос увидят все участники.</p>${ctx.shared.map(f=>{
+      const added=f.ids.includes(ctx.picking);
+      return button('public-add',`<span>${esc(f.name)}</span><span>${added?'✓ Добавлено':'+ Добавить'}</span>`,`type="button" data-id="${f.id}" ${added?'disabled':''}`,'line folder-link');
+    }).join('')}`;
   }
   function folderDialog(ctx,qid,rename){
     return `<form id="folder-form"><div class="line"><h2>${qid?'Добавить в папку':rename?'Переименовать папку':'Новая папка'}</h2>${button('close-folder','×','type="button" aria-label="Закрыть"','theme')}</div>
+      ${qid?button('pick-shared','Выбрать общую папку ›',`type="button" data-q="${qid}"`,'link'):''}
       ${qid?ctx.state.folders.map(f=>`<label class="folder-check"><input type="checkbox" data-folder="${f.id}" ${f.ids.includes(qid)?'checked':''}> ${esc(f.name)}</label>`).join(''):''}
       <label>${qid?'Новая папка':'Название'}<input name="title" maxlength="80" placeholder="Например, к экзамену" value="${esc(rename?.name||'')}" ${qid&&ctx.state.folders.length?'':'required'}></label>
       <div class="row"> <button class="primary">${qid?'Готово':rename?'Сохранить':'Создать'}</button>${button('close-folder','Отмена','type="button"','quiet')}</div></form>`;
@@ -2702,7 +2720,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   function renderApp(ctx){
     const s=ctx.subjectById.get(ctx.setupDraft.subjectIds[0]);
     const qs=s?ctx.questions.filter(q=>q.subject===s.id):[];
-    const views={folders:renderFolders,folder:renderFolder,home:renderHome,coverage:renderCoverage,setup:renderSetup,session:renderSession,summary:renderSummary,settings:renderSettings,bank:renderBank,stats:renderStats};
+    const views={shared:renderShared,folders:renderFolders,folder:renderFolder,home:renderHome,coverage:renderCoverage,setup:renderSetup,session:renderSession,summary:renderSummary,settings:renderSettings,bank:renderBank,stats:renderStats};
     const dark=ctx.state.theme==='dark', session=ctx.view==='session';
     return `<header><div class="line"><button class="brand" data-action="nav" data-view="home"><svg viewBox="0 0 32 32" width="31" height="31" aria-hidden="true"><path fill="currentColor" d="M2 5Q9 3 15 8V28Q9 23 2 25ZM30 5Q23 3 17 8V28Q23 23 30 25Z"/></svg>ИДДО</button>
       <div class="row">${session?nav('home','Сохранить и выйти'):nav('settings','Настройки')}
@@ -2710,11 +2728,46 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       <main class="${ctx.view}">
       ${!ctx.storageAvailable?'<p class="bad">Браузер не сохраняет прогресс и папки. При закрытии или перезагрузке страницы они будут потеряны.</p>':''}
       ${ctx.flashMessage?`<p role="status">${esc(ctx.flashMessage.text)}</p>`:''}
-      ${ctx.view==='folder'?nav('folders','← Мои папки'):ctx.view==='bank'&&ctx.bankFilter.folder?button('open-folder','← К папке',`data-id="${ctx.bankFilter.folder}"`,'link'):ctx.view==='stats'||(ctx.view==='bank'&&ctx.bankFilter.origin)?nav('setup','← К предмету'):session||ctx.view==='home'?'':nav('home','← Дисциплины')}
+      ${ctx.view==='folder'?(s.folder.shared?nav('shared','← Общие папки'):nav('folders','← Мои папки')):ctx.view==='bank'&&ctx.bankFilter.folder?button('open-folder','← К папке',`data-id="${ctx.bankFilter.folder}"`,'link'):ctx.view==='stats'||(ctx.view==='bank'&&ctx.bankFilter.origin)?nav('setup','← К предмету'):session||ctx.view==='home'?'':nav('home','← Дисциплины')}
       ${views[ctx.view](ctx,s,qs)}</main>`;
   }
-  return {renderApp,remaining,coverageQuestions,bankResults,folderDialog,saveLabel};
+  return {renderApp,remaining,coverageQuestions,bankResults,folderDialog,saveLabel,publicPicker};
 });
+
+
+/* === shared.js === */
+// Only load Firebase after the student opens shared folders.
+window.connectSharedFolders=async function(onChange,onError){
+  const base='https://www.gstatic.com/firebasejs/13.5.1/firebase-';
+  const [app,auth,db]=await Promise.all(['app','auth','firestore'].map(name=>import(base+name+'.js')));
+  const project=app.getApps().find(a=>a.name==='iddo')||app.initializeApp({
+    apiKey:'AIzaSyDqixCf-6NAA3sMZNV5dMXjFQGe2E5-7QE',
+    authDomain:'iddo-79436.firebaseapp.com',
+    projectId:'iddo-79436',
+    appId:'1:224744623345:web:de0d41684d714e10ac2d50'
+  },'iddo');
+  const login=auth.getAuth(project);
+  await login.authStateReady();
+  const {uid}=login.currentUser||(await auth.signInAnonymously(login)).user;
+  const folders=db.collection(db.getFirestore(project),'sharedFolders');
+  const ref=f=>db.doc(folders,f.id.slice('shared-'.length));
+  const watch=()=>db.onSnapshot(folders,{includeMetadataChanges:true},snap=>{
+    if(snap.metadata.fromCache||snap.metadata.hasPendingWrites)return;
+    const list=snap.docs.filter(d=>/^[a-zA-Z0-9]{20}$/.test(d.id)).map(d=>{
+      const {name,items,owner,created}=d.data();
+      return {id:'shared-'+d.id,name,ids:Object.keys(items),shared:true,mine:owner===uid,
+        added:Object.keys(items).filter(id=>items[id]===uid),time:created.toMillis()};
+    });
+    onChange(list.sort((a,b)=>b.time-a.time));
+  },onError);
+  return {
+    watch,
+    create:name=>db.addDoc(folders,{name,owner:uid,items:{},last:'',created:db.serverTimestamp()}),
+    rename:(f,name)=>db.updateDoc(ref(f),{name}),
+    remove:f=>db.deleteDoc(ref(f)),
+    item:(f,id,add)=>db.updateDoc(ref(f),{['items.'+id]:add?uid:db.deleteField(),last:id})
+  };
+};
 
 
 /* === app.js === */
@@ -2740,6 +2793,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const state = storage.load();
 
     const ctx = {
+      shared:[],cloudReady:false,
       subjects,
       papers,
       questions,
@@ -2797,7 +2851,11 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       ctx.state.activeSession=null;
       for(const a of Object.values(saved)){
         if(!Array.isArray(a?.queue)||!a.queue.length||!a.settings||!Array.isArray(a.results)) continue;
-        const folder=subjectById.get(a.subjectIds?.[0])?.folder;
+        const section=a.subjectIds?.[0];
+        if(/^shared-[a-zA-Z0-9]{20}$/.test(section)&&!subjectById.has(section)){
+          registerFolder({id:section,name:'Общая папка',shared:true,ids:a.queue.map(x=>x?.questionId),added:[]});
+        }
+        const folder=subjectById.get(section)?.folder;
         const mixed=folder||['final','choice','coverage'].includes(a.subjectIds?.[0]);
         const sid=mixed?a.subjectIds[0]:questionById.get(a.queue[0]?.questionId)?.subject;
         if(!sid||!a.queue[a.currentIndex]||a.queue.some(i=>{
@@ -2912,7 +2970,65 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       document.getElementById('bank-results').innerHTML=root.ExamUI.bankResults(ctx);
       highlight();
     }
+    let cloud, stopWatching, generation=0, pendingLink;
+    function drawPicker(){
+      const list=document.getElementById('public-picker');
+      if(list)list.innerHTML=root.ExamUI.publicPicker(ctx);
+    }
+    function connect(){
+      const n=++generation;
+      stopWatching?.();
+      ctx.cloudReady=false;ctx.cloudError=false;
+      const fail=err=>{
+        if(n!==generation)return;
+        console.warn('Shared folders unavailable',err?.code||err?.message);
+        ctx.cloudReady=false;ctx.cloudError=true;drawPicker();
+        if(ctx.view==='shared')render();
+      };
+      const timer=setTimeout(()=>{if(!ctx.cloudReady)fail()},15000);
+      root.connectSharedFolders(list=>{
+        if(n!==generation)return;
+        clearTimeout(timer);
+        ctx.cloudReady=true;ctx.cloudError=false;
+        ctx.shared=list;
+        list.forEach(registerFolder);drawPicker();
+        const find=id=>list.find(f=>f.id===id);
+        if(ctx.view==='shared'&&pendingLink){
+          const id=pendingLink;pendingLink=null;
+          if(find(id)){openFolder(id);return}
+          ctx.flashMessage={text:'Эта папка больше недоступна.'};
+        }
+        const id=ctx.view==='bank'?ctx.bankFilter.folder:ctx.setupDraft.subjectIds[0];
+        if(['bank','folder'].includes(ctx.view)&&id?.startsWith('shared-')){
+          if(!find(id)){
+            ctx.view='shared';ctx.flashMessage={text:'Папка удалена.'};
+          }else if(ctx.view==='bank'){
+            for(const b of appEl.querySelectorAll('[data-action="save-item"]'))
+              b.textContent=root.ExamUI.saveLabel(ctx,questionById.get(b.dataset.q));
+            return;
+          }
+        }
+        if(ctx.view==='shared'||(ctx.view==='folder'&&id?.startsWith('shared-')))render();
+      },fail).then(client=>{
+        if(n!==generation)return;
+        cloud=client;stopWatching=client.watch();
+      }).catch(fail);
+    }
+    async function changeShared(btn,write){
+      if(!ctx.cloudReady){alert('Нет связи. Откройте общие папки и повторите подключение.');return}
+      btn.disabled=true;
+      const msg=document.createElement('small');
+      msg.textContent='Сохраняем…';btn.after(msg);
+      const timer=setTimeout(()=>msg.textContent='Ждём подтверждения от сервера…',5000);
+      try{await write()}
+      catch(err){console.warn('Shared folder write',err.code);alert('Изменение не сохранено. Проверьте подключение и права на папку.')}
+      finally{clearTimeout(timer);msg.remove();btn.disabled=false}
+    }
     function openFolder(id){
+      if(id.startsWith('shared-')&&!ctx.shared.some(f=>f.id===id)){
+        ctx.session=null;ctx.view='shared';ctx.flashMessage={text:'Папка недоступна.'};render();return;
+      }
+
       ctx.setupDraft={subjectIds:[id],mode:'regular',count:'all'};
       ctx.view='folder';ctx.session=null;ctx.flashMessage=null;render();
     }
@@ -2985,6 +3101,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         if(ctx.view==='session')persist();
         ctx.session=null;
         ctx.view = btn.getAttribute('data-view') || 'home';
+        pendingLink=null;
+        if(ctx.view==='shared'&&!ctx.cloudReady)connect();
         ctx.flashMessage = null;
         render();
         return;
@@ -3021,10 +3139,45 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         ctx.view=ctx.session.finished?'summary':'session';
         render();return;
       }
+      if(action==='pick-shared'){
+        const modal=btn.closest('dialog');
+        const q=questionById.get(btn.dataset.q);
+        modal.innerHTML='<div class="line"><h2>Общие папки</h2><button data-action="close-folder" aria-label="Закрыть">×</button></div><div id="public-picker"></div>';
+        ctx.picking=q.id;
+        modal.onclose=()=>{ctx.picking=null;modal.remove()};
+        if(!ctx.cloudReady)connect();
+        drawPicker();return;
+      }
+      if(action==='public-add'){
+        const f=ctx.shared.find(x=>x.id===btn.dataset.id);
+        if(f&&ctx.picking&&!f.ids.includes(ctx.picking)){
+          const id=ctx.picking;
+          changeShared(btn,()=>cloud.item(f,id,true));
+        }
+        return;
+      }
+      if(action==='reconnect'){connect();if(ctx.picking)drawPicker();else render();return}
+      if(action==='create-shared'){
+        const name=prompt('Название общей папки. Оно будет видно всем участникам. Не указывайте личные данные.')?.trim();
+        if(!name)return;
+        if(name.length>80){alert('Максимум 80 символов');return}
+        changeShared(btn,async()=>{
+          const doc=await cloud.create(name);
+          if(ctx.view==='shared'){
+            const id='shared-'+doc.id;
+            if(ctx.shared.some(f=>f.id===id))openFolder(id);
+            else pendingLink=id;
+          }
+        });return;
+      }
       if(action==='open-folder'){openFolder(btn.dataset.id);return}
       if(action==='close-folder'){btn.closest('dialog').close();return}
       if(action==='save-item'&&ctx.bankFilter.folder){
         const f=subjectById.get(ctx.bankFilter.folder).folder;
+        if(f.shared){
+          if(!f.ids.includes(btn.dataset.q))changeShared(btn,()=>cloud.item(f,btn.dataset.q,true));
+          return;
+        }
         if(!f.ids.includes(btn.dataset.q)){
           f.ids.push(btn.dataset.q);persist();
           if(ctx.storageAvailable)btn.textContent='✓ Добавлено';
@@ -3035,6 +3188,26 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       if(action==='save-item'||action==='new-folder'){editFolders(btn);return}
       if(ctx.view==='folder'){
         const f=subjectById.get(ctx.setupDraft.subjectIds[0]).folder;
+        if(f.shared){
+          if(action==='share-link'){
+            const url='https://kublahan.github.io/IDDO/#'+f.id;
+            Promise.resolve().then(()=>navigator.clipboard.writeText(url)).then(()=>btn.textContent='Ссылка скопирована').catch(()=>prompt('Ссылка на папку',url));return;
+          }
+          if(action==='rename-folder'){
+            const name=prompt('Название общей папки',f.name)?.trim();
+            if(name?.length>80)alert('Максимум 80 символов');
+            else if(name&&name!==f.name)changeShared(btn,()=>cloud.rename(f,name));
+            return;
+          }
+          if(action==='delete-folder'){
+            if(confirm('Удалить общую папку «'+f.name+'» для всех участников?'))changeShared(btn,()=>cloud.remove(f));
+            return;
+          }
+          if(action==='remove-item'){
+            if(confirm('Убрать вопрос из общей папки для всех участников?'))changeShared(btn,()=>cloud.item(f,btn.dataset.q,false));
+            return;
+          }
+        }
         if(action==='rename-folder'){editFolders(btn,f);return}
         if(action==='delete-folder'){
           if(!confirm('Удалить папку «'+f.name+'» и её сохранённую попытку? Прогресс по вопросам останется.'))return;
@@ -3351,7 +3524,15 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       exportStateText: () => storage.exportJSON(ctx.state)
     };
 
-    render();
+    function followLink(){
+      if(!/^#shared-[a-zA-Z0-9]{20}$/.test(location.hash))return;
+      pendingLink=location.hash.slice(1);
+      history.replaceState(null,'',location.pathname+location.search);
+      if(ctx.view==='session')persist();
+      ctx.session=null;ctx.view='shared';connect();render();
+    }
+    window.addEventListener('hashchange',followLink);
+    render();followLink();
   }
 
   if (typeof document !== 'undefined') {
