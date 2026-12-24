@@ -123,6 +123,21 @@ math{font-family:"Cambria Math",math;font-weight:400}
 pre{padding:18px;background:var(--soft);border-radius:10px;overflow:auto;font-size:16px}
 article,.topic,.summary>details{border-top:1px solid var(--border);padding:16px 0;margin:0}
 .bank>input{margin-bottom:16px}
+.library-links{display:grid;grid-template-columns:1.5fr 1fr;gap:10px;margin-bottom:12px}
+.library-links button:first-child{color:var(--accent)}
+.bank .line button,.folder article button{flex-shrink:0}
+.bank article .line,.folder article .line{align-items:baseline}
+.bank .line h1{font-size:clamp(28px,4vw,42px)}
+.folder-link{width:100%;text-align:left;margin-top:12px}
+.folder-modes{margin:16px 0}
+.folder .prompt{font-size:19px}
+dialog{color:var(--ink);background:var(--paper);border:1px solid var(--border);border-radius:16px;padding:20px;width:min(420px,94vw);max-height:85dvh}
+dialog::backdrop{background:#071a2077}
+dialog h2{margin:0}
+dialog label{display:block;margin:12px 0}
+dialog .folder-check{padding:8px 0;border-bottom:1px solid var(--border)}
+dialog input[name=title]{margin:6px 0}
+@media(max-width:500px){.library-links button{padding:10px 6px;font-size:15px}.bank .line h1{font-size:26px}}
 .score{gap:26px}
 .score strong{font:56px Georgia;color:var(--accent)}
 .summary>.row{margin:24px 0}
@@ -253,6 +268,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       version: SCHEMA_VERSION,
       theme: 'light',
       sessions: {},
+      folders: [],
       finalHistory: {},
       choiceHistory: {},
       choiceScores: {},
@@ -328,6 +344,14 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       state.progress = cleanProgress;
     }
 
+    const seenFolders=new Set();
+    for(const f of Array.isArray(raw.folders)?raw.folders:[]){
+      if(typeof f?.id!=='string'||!/^folder-[a-z0-9]+$/.test(f.id)||seenFolders.has(f.id)||
+         typeof f.name!=='string'||!f.name.trim()||!Array.isArray(f.ids))continue;
+      seenFolders.add(f.id);
+      state.folders.push({id:f.id,name:f.name.trim().slice(0,80),
+        ids:[...new Set(f.ids.filter(id=>typeof id==='string'&&/^[a-z]+-\d+$/.test(id)))]});
+    }
     if (Array.isArray(raw.mistakesHistory)) {
       state.mistakesHistory = raw.mistakesHistory
         .filter((m) => m && typeof m === 'object' && typeof m.questionId === 'string')
@@ -1791,7 +1815,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const isFinal = settings.subjectIds?.length === 1 && isMixedTest(settings.subjectIds[0]);
     const history=state[historyKey(settings.subjectIds?.[0])] || {};
     const finalRound=isFinal && !settings.onlyIds ? nextFinalRound(history) : undefined;
-    const coverage=settings.subjectIds?.[0]==='coverage';
+    const coverage=settings.subjectIds?.[0]==='coverage'||settings.subjectIds?.[0]?.startsWith('folder-');
     const pool = isFinal ? finalQuestions(allQuestions, settings, history, finalRound, rng,state.progress || {})
       : coverage ? allQuestions.filter(q=>settings.onlyIds?.includes(q.id))
       : filterQuestions(allQuestions, settings, state.progress || {});
@@ -2083,6 +2107,72 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
 });
 
 
+/* === search.js === */
+(function(root){
+  'use strict';
+  const normalize=s=>s.toLowerCase().replace(/ё/g,'е');
+  const tokens=s=>normalize(s).match(/[\p{L}\d]+/gu)||[];
+  const stop=new Set('в во и а на о по с из для к при это как где что какие какой какая the a of to is'.split(' '));
+  const stem=w=>w.replace(/^([а-я]{4,}?)(иями|ами|ями|ого|его|ому|ему|ыми|ими|ых|их|ым|им|ом|ем|ов|ев|ая|яя|ой|ый|ий|ую|юю|ое|ее|ые|ие|ам|ям|ах|ях|а|я|у|ю|е|о|ы|и|ь)$/u,'$1');
+  // One insertion, deletion, substitution or adjacent transposition.
+  function near(a,b){
+    if(Math.abs(a.length-b.length)>1)return false;
+    let i=0;
+    while(i<a.length&&a[i]===b[i])i++;
+    if(a.length!==b.length)return a.slice(i+Number(a.length>b.length))===b.slice(i+Number(b.length>a.length));
+    return a.slice(i+1)===b.slice(i+1) ||
+      (a[i]===b[i+1]&&a[i+1]===b[i]&&a.slice(i+2)===b.slice(i+2));
+  }
+  function build(questions,summary){
+    return questions.map(q=>{
+      const words=new Map();
+      const add=(text,weight)=>{for(const w of tokens(text))if(!words.has(w))words.set(w,weight)};
+      const title=[q.prompt,q.code,q.sourceFragment,q.reconstruction].join(' ');
+      add(title,1);
+      for(const group of [q.options,q.leftItems,q.rightItems,q.sequenceItems])for(const item of group||[])add(item.text,.9);
+      add([summary(q,'source'),summary(q,'verified'),q.modelAnswer,q.acceptedAnswers].join(' '),.8);
+      add([q.topic,q.explanation].join(' '),.55);
+      return {q,words,title:normalize(title)};
+    });
+  }
+  function find(index,f){
+    const query=normalize(f.query.trim());
+    const all=[...new Set(tokens(query))], meaningful=all.filter(w=>!stop.has(w));
+    const terms=(meaningful.length?meaningful:all).slice(0,24).map(w=>[w,stem(w)]);
+    const cache=new Map();
+    function matches(word){
+      if(cache.has(word))return cache.get(word);
+      const base=stem(word), hits=[];
+      terms.forEach(([t,s],i)=>{
+        let score=0;
+        if(t===word)score=1;
+        else if(/^\d+$/.test(t))return;
+        else if(t.length>=2&&word.startsWith(t))score=.9;
+        else if(t.length>=3&&word.includes(t))score=.78;
+        else if(s===base)score=.88;
+        else if(s.length>=4&&near(s,base))score=.66;
+        if(score)hits.push([i,score]);
+      });
+      cache.set(word,hits);
+      return hits;
+    }
+    const results=[];
+    for(const {q,words,title} of index){
+      if((f.subject!=='all'&&q.subject!==f.subject)||(f.type!=='all'&&q.type!==f.type)||(f.onlyDiscrepancies&&!q.sourceDiscrepancy))continue;
+      const best=terms.map(()=>0);
+      if(terms.length)for(const [word,weight] of words)for(const [i,value] of matches(word))best[i]=Math.max(best[i],weight*value);
+      const exact=query && (title.includes(query)||q.id===query);
+      if(!exact && ((query&&!terms.length)||best.filter(Boolean).length<Math.ceil(terms.length*.66)))continue;
+      results.push({q,score:(exact?terms.length+1:0)+best.reduce((a,b)=>a+b,0)});
+    }
+    return {items:results.sort((a,b)=>b.score-a.score).map(r=>r.q),hits:w=>matches(normalize(w)).length>0};
+  }
+  const api={build,find};
+  if(typeof module==='object'&&module.exports)module.exports=api;
+  else root.ExamSearch=api;
+})(globalThis);
+
+
 /* === ui.js === */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
@@ -2091,7 +2181,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       require('./checker.js'),
       require('./srs.js'),
       require('./stats.js'),
-      require('./session.js')
+      require('./session.js'),require('./search.js')
     );
   } else {
     root.ExamUI = factory(
@@ -2099,10 +2189,10 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       root.ExamChecker,
       root.ExamSRS,
       root.ExamStats,
-      root.ExamSession
+      root.ExamSession,root.ExamSearch
     );
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (ExamMath, ExamChecker, ExamSRS, ExamStats, ExamSession) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (ExamMath, ExamChecker, ExamSRS, ExamStats, ExamSession, ExamSearch) {
   'use strict';
 
   const TYPE_LABELS = {
@@ -2263,6 +2353,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const records=ExamStats.bankProgress(ctx.state.progress,ctx.papers);
     const doneTotal=ctx.questions.filter(q=>records[q.id]?.attempts>0).length;
     return `<h1>Выберите дисциплину</h1>
+      <div class="library-links">${button('open-bank','Поиск по всем вопросам')}
+      ${button('nav','Мои папки · '+ctx.state.folders.length,'data-view="folders"')}</div>
       ${button('open-setup',`<span class="line"><span>Общий прогресс</span><span>${doneTotal} из ${ctx.questions.length} ›</span></span>
         <progress value="${doneTotal}" max="${ctx.questions.length}"></progress>
         <small>${ctx.state.sessions.coverage?'Продолжить тренировку':doneTotal===ctx.questions.length?'Все вопросы пройдены':'Осталось пройти · '+(ctx.questions.length-doneTotal)}</small>`,'data-subject="coverage"','coverage-link')}
@@ -2479,7 +2571,7 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       revealed?button('open-self-grade','Ошибся','data-ok="false"')+go('open-self-grade','Ответил верно','data-ok="true"'):
       exam?go('exam-submit-next',last?'Завершить экзамен':'Далее'):go('check-answer',q.type==='open'||missing?'Сравнить ответ':'Проверить ответ');
     const hints={multiple:q.number?'Выберите один или несколько ответов':'Выберите несколько ответов',single:'Выберите один ответ',matching:'Подберите пары',sequence:'Расставьте по порядку',numeric:'Введите число',fill_blank:'Заполните пропуск',open:'Развёрнутый ответ'};
-    return `<div class="line"><b>${['final','choice','coverage'].includes(s.id)?esc(ctx.subjectById.get(q.subject).title):s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
+    return `<div class="line"><b>${s.folder||['final','choice','coverage'].includes(s.id)?esc(ctx.subjectById.get(q.subject).title):s.title}</b>${button('finish-early','Завершить','','quiet')}</div>
       <progress value="${a.queue.slice(0,a.currentIndex+1).filter(x=>!x.isRetry).length}" max="${total||1}"></progress>
       <div class="line"><span class="eyebrow">${key==="verified"?"Альтернативный ключ · ":""}${number} · ${flash?'Карточка':hints[q.type]}</span>
       ${button('toggle-flag',ctx.state.progress[q.id]?.flagged?'★':'☆',`aria-label="Отметить" data-qid="${q.id}"`,'star')}</div>
@@ -2515,13 +2607,13 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     const first=a.results.filter(x=>!x.isRetry), wrong=first.filter(x=>!x.isCorrect&&!x.skipped);
     const left=remaining(a);
     const skipped=first.filter(x=>x.skipped).length;
-    return `<small>${s.title}</small><h1>Результаты</h1>
+    return `<small>${esc(s.title)}</small><h1>Результаты</h1>
       <div class="score"><strong>${r.primaryTotal?r.primaryPercent+'%':'—'}</strong><div>Верно с первой попытки<br><b>${r.primaryCorrect} из ${r.primaryTotal}</b></div></div>
       <p>Ошибок с первой попытки · ${wrong.length} ${skipped?' · Пропущено '+skipped:''}</p>
       ${r.retryTotal?`<p>При повторении верно · ${r.retryCorrect} из ${r.retryTotal}</p>`:''}
       ${a.queue.filter(x=>!x.isRetry).length>first.length?`<p>Без ответа осталось · ${a.queue.filter(x=>!x.isRetry).length-first.length}</p>`:''}
       <div class="row">${left.length?button('retry','Повторить ошибки · '+left.length,'','primary'):''}
-      ${button('open-setup',s.id==='coverage'?'К общему прогрессу':(ExamSession.isMixedTest(s.id)||s.items)?'Новый тест':'Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
+      ${s.folder?button('open-folder','К папке',`data-id="${s.id}"`):button('open-setup',s.id==='coverage'?'К общему прогрессу':(ExamSession.isMixedTest(s.id)||s.items)?'Новый тест':'Новая тренировка',`data-subject="${s.id}"`,left.length?'':'primary')}</div>
       ${s.id==='choice'?choiceStats(ctx):''}
       <h2>Разбор ответов</h2>${first.sort((x,y)=>Number(x.isCorrect)-Number(y.isCorrect)).map(x=>{
         const q=ctx.questionById.get(x.questionId);
@@ -2542,20 +2634,66 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     }
     return [...ids];
   }
-  function renderBank(ctx,s,qs){
+  function saveLabel(ctx,q){
+    const target=ctx.state.folders.find(f=>f.id===ctx.bankFilter.folder);
+    if(target)return target.ids.includes(q.id)?'✓ Добавлено':'+ Добавить';
+    const n=ctx.state.folders.filter(f=>f.ids.includes(q.id)).length;
+    return n?'✓ В папках · '+n:'+ В папку';
+  }
+  function bankCard(ctx,q,folder){
+    return `<article data-bank-id="${q.id}"><div class="line">
+      <small>${esc(ctx.subjectById.get(q.subject).title)} · № ${Number(q.id.slice(-3))} · ${TYPE_LABELS[q.type]}</small>
+      ${folder?button('remove-item','Убрать',`data-q="${q.id}"`,'link'):button('save-item',saveLabel(ctx,q),`data-q="${q.id}"`,'link')}
+      </div><small>${esc(q.topic)}</small>
+      <div class="search-copy">${prompt(q)}${itemsPreview(q)}</div>
+      <details><summary>Показать ответ</summary>${renderSolution(q,ExamChecker.prepareQuestionView(q,false),null,'source')}${renderAnswerNotes(q)}</details></article>`;
+  }
+  function bankResults(ctx){
     const f=ctx.bankFilter;
-    const filtered=qs.filter(q=>(!f.onlyDiscrepancies||q.sourceDiscrepancy)&&(f.type==='all'||q.type===f.type)&&
-      [q.prompt,q.code,q.explanation,summary(q,'source'),summary(q,'verified'),...['options','leftItems','rightItems','sequenceItems'].flatMap(k=>q[k]?.map(x=>x.text)||[])].join(' ').toLowerCase().includes(f.query.trim().toLowerCase()));
-    return `<small>${s.title}</small><h1>Поиск вопросов</h1>
-      <input id="bank-search" type="search" placeholder="Вопрос или ответ" value="${esc(f.query)}">
-      <div class="row"><select aria-label="Тип" id="bank-type"><option value="all">Все типы</option>${Object.entries(TYPE_LABELS).map(([k,v])=>`<option value="${k}" ${f.type===k?'selected':''}>${v}</option>`).join('')}</select>
-      <label><input type="checkbox" id="bank-discrepancies" ${f.onlyDiscrepancies?'checked':''}> С примечаниями</label></div>
-      <p>Найдено · ${filtered.length}</p>${filtered.map(q=>`<article><small>№ ${Number(q.id.slice(-3))} · ${q.topic}</small>${prompt(q)}${itemsPreview(q)}
-      <details><summary>Показать ответ</summary>${renderSolution(q, ExamChecker.prepareQuestionView(q, false), null, 'source')}${renderAnswerNotes(q)}</details></article>`).join('')}`;
+    ctx.searchIndex ||= ExamSearch.build(ctx.questions,summary);
+    const {items,hits}=ExamSearch.find(ctx.searchIndex,f);
+    ctx.searchHit=hits;
+    const limit=f.subject==='all'?f.limit:items.length;
+    return `<p role="status">Найдено · ${items.length}</p>
+      ${items.length?'':'Попробуйте оставить одно ключевое слово или изменить фильтры.'}
+      ${items.slice(0,limit).map(q=>bankCard(ctx,q)).join('')}
+      ${items.length>limit?button('bank-more','Показать ещё · '+Math.min(20,items.length-limit)):''}`;
+  }
+  function renderBank(ctx){
+    const f=ctx.bankFilter;
+    const option=(id,name,selected)=>`<option value="${id}" ${id===selected?'selected':''}>${esc(name)}</option>`;
+    return `<div class="line"><h1>Поиск вопросов</h1>${nav('folders','Мои папки')}</div>
+      ${f.folder?`<p>Добавляйте вопросы в папку «${esc(ctx.subjectById.get(f.folder).title)}»</p>`:''}
+      <input id="bank-search" type="search" aria-label="Поиск вопросов" placeholder="Часть вопроса или ответа" maxlength="250" value="${esc(f.query)}">
+      <div class="row coverage-controls"><select aria-label="Дисциплина" id="bank-subject"><option value="all">Все дисциплины</option>${ctx.subjects.map(s=>option(s.id,s.title,f.subject)).join('')}</select>
+      <select aria-label="Тип" id="bank-type"><option value="all">Все типы</option>${Object.entries(TYPE_LABELS).map(([k,v])=>option(k,v,f.type)).join('')}</select></div>
+      <div class="line"><label><input type="checkbox" id="bank-discrepancies" ${f.onlyDiscrepancies?'checked':''}> С примечаниями</label>${button('bank-clear','Сбросить','','link')}</div>
+      <div id="bank-results">${bankResults(ctx)}</div>`;
+  }
+  function renderFolders(ctx){
+    return `<h1>Мои папки</h1><p>Папки доступны только в этом браузере на этом устройстве.</p>
+      <div class="row">${button('new-folder','+ Создать папку','','primary')}${button('open-bank','Найти вопросы')}</div>
+      ${ctx.state.folders.length?'':'<p>Найдите вопрос и нажмите «+ В папку». Создать папку можно прямо из поиска.</p>'}
+      ${ctx.state.folders.map(f=>button('open-folder',`<span>${esc(f.name)}<small>${countLabel(f.ids.length)}${ctx.state.sessions[f.id]?' · Продолжить':''}</small></span>›`,`data-id="${f.id}"`,'line folder-link')).join('')}`;
+  }
+  function renderFolder(ctx,s){
+    const f=s.folder, saved=ctx.state.sessions[f.id];
+    return `<h1>${esc(f.name)}</h1>
+      <div class="row">${button('open-bank','+ Добавить вопросы',`data-folder="${f.id}"`)}${button('rename-folder','Переименовать','','link')}${button('delete-folder','Удалить папку','','quiet')}</div>
+      <h2>${countLabel(f.ids.length)}</h2>
+      ${saved?button('resume-session','Продолжить · '+Math.min(saved.currentIndex+1,saved.queue.length)+' из '+saved.queue.length,'','primary'):''}
+      ${f.ids.length?`<div class="row folder-modes">${['regular','exam','flashcards'].map(mode=>button('study-folder',modes[mode][0],`data-mode="${mode}"`,mode==='regular'&&!saved?'primary':'')).join('')}</div>`:'Добавьте вопросы из поиска, чтобы начать тренировку.'}
+      ${f.ids.map(id=>bankCard(ctx,ctx.questionById.get(id),true)).join('')}`;
+  }
+  function folderDialog(ctx,qid,rename){
+    return `<form id="folder-form"><div class="line"><h2>${qid?'Добавить в папку':rename?'Переименовать папку':'Новая папка'}</h2>${button('close-folder','×','type="button" aria-label="Закрыть"','theme')}</div>
+      ${qid?ctx.state.folders.map(f=>`<label class="folder-check"><input type="checkbox" data-folder="${f.id}" ${f.ids.includes(qid)?'checked':''}> ${esc(f.name)}</label>`).join(''):''}
+      <label>${qid?'Новая папка':'Название'}<input name="title" maxlength="80" placeholder="Например, к экзамену" value="${esc(rename?.name||'')}" ${qid&&ctx.state.folders.length?'':'required'}></label>
+      <div class="row"> <button class="primary">${qid?'Готово':rename?'Сохранить':'Создать'}</button>${button('close-folder','Отмена','type="button"','quiet')}</div></form>`;
   }
   function renderStats(ctx,s,qs){
     const r=ExamStats.computeSubjectStats(qs,ExamStats.bankProgress(ctx.state.progress,ctx.papers));
-    return `<small>${s.title}</small><h1>Статистика</h1>
+    return `<small>${esc(s.title)}</small><h1>Статистика</h1>
       <p>Пройдено ${r.passedUnique} из ${r.total} · Освоено ${r.mastered} · Пора повторить ${r.dueCount}</p>
       <p>Верно с первой попытки · ${r.firstAttemptPercent==null?'—':r.firstAttemptPercent+'%'}</p>
       <p>Верно при повторении · ${r.repeatCorrectTotal} из ${r.repeatAttemptsTotal}</p>
@@ -2564,18 +2702,18 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   function renderApp(ctx){
     const s=ctx.subjectById.get(ctx.setupDraft.subjectIds[0]);
     const qs=s?ctx.questions.filter(q=>q.subject===s.id):[];
-    const views={home:renderHome,coverage:renderCoverage,setup:renderSetup,session:renderSession,summary:renderSummary,settings:renderSettings,bank:renderBank,stats:renderStats};
+    const views={folders:renderFolders,folder:renderFolder,home:renderHome,coverage:renderCoverage,setup:renderSetup,session:renderSession,summary:renderSummary,settings:renderSettings,bank:renderBank,stats:renderStats};
     const dark=ctx.state.theme==='dark', session=ctx.view==='session';
     return `<header><div class="line"><button class="brand" data-action="nav" data-view="home"><svg viewBox="0 0 32 32" width="31" height="31" aria-hidden="true"><path fill="currentColor" d="M2 5Q9 3 15 8V28Q9 23 2 25ZM30 5Q23 3 17 8V28Q23 23 30 25Z"/></svg>ИДДО</button>
       <div class="row">${session?nav('home','Сохранить и выйти'):nav('settings','Настройки')}
       ${button('toggle-theme',dark?'☀':'☾','aria-label="Сменить тему"','theme')}</div></div></header>
       <main class="${ctx.view}">
-      ${!ctx.storageAvailable?'<p class="bad">Браузер не сохраняет прогресс. При закрытии или перезагрузке страницы он будет потерян.</p>':''}
+      ${!ctx.storageAvailable?'<p class="bad">Браузер не сохраняет прогресс и папки. При закрытии или перезагрузке страницы они будут потеряны.</p>':''}
       ${ctx.flashMessage?`<p role="status">${esc(ctx.flashMessage.text)}</p>`:''}
-      ${['bank','stats'].includes(ctx.view)?nav('setup','← К предмету'):session||ctx.view==='home'?'':nav('home','← Дисциплины')}
+      ${ctx.view==='folder'?nav('folders','← Мои папки'):ctx.view==='bank'&&ctx.bankFilter.folder?button('open-folder','← К папке',`data-id="${ctx.bankFilter.folder}"`,'link'):ctx.view==='stats'||(ctx.view==='bank'&&ctx.bankFilter.origin)?nav('setup','← К предмету'):session||ctx.view==='home'?'':nav('home','← Дисциплины')}
       ${views[ctx.view](ctx,s,qs)}</main>`;
   }
-  return {renderApp,remaining,coverageQuestions};
+  return {renderApp,remaining,coverageQuestions,bankResults,folderDialog,saveLabel};
 });
 
 
@@ -2631,7 +2769,12 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       document.documentElement.setAttribute('data-theme', ctx.state.theme === 'dark' ? 'dark' : 'light');
     }
 
+    function registerFolder(f){
+      f.ids=f.ids.filter(id=>questionById.has(id)&&!questionById.get(id).number);
+      subjectById.set(f.id,{id:f.id,title:f.name,folder:f});
+    }
     function restoreSessions(){
+      ctx.state.folders.forEach(registerFolder);
       const saved=ctx.state.sessions;
       const old=ctx.state.activeSession;
       if(old && Array.isArray(old.results) && old.settings){
@@ -2654,11 +2797,12 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       ctx.state.activeSession=null;
       for(const a of Object.values(saved)){
         if(!Array.isArray(a?.queue)||!a.queue.length||!a.settings||!Array.isArray(a.results)) continue;
-        const mixed=['final','choice','coverage'].includes(a.subjectIds?.[0]);
+        const folder=subjectById.get(a.subjectIds?.[0])?.folder;
+        const mixed=folder||['final','choice','coverage'].includes(a.subjectIds?.[0]);
         const sid=mixed?a.subjectIds[0]:questionById.get(a.queue[0]?.questionId)?.subject;
         if(!sid||!a.queue[a.currentIndex]||a.queue.some(i=>{
           const q=questionById.get(i?.questionId);
-          return !q || (mixed ? !!q.number : q.subject!==sid);
+          return !q || (folder&&!folder.ids.includes(q.id)) || (mixed ? !!q.number : q.subject!==sid);
         })) continue;
         a.subjectIds=[sid];
         a.settings.subjectIds=[sid];
@@ -2745,15 +2889,72 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
       }
       const scrollY = window.scrollY;
       appEl.innerHTML = root.ExamUI.renderApp(ctx);
-      // Сохраняем фокус на текстовом поле поиска банка при вводе
-      if (ctx.view === 'bank' && ctx._keepBankFocus) {
-        const inp = document.getElementById('bank-search');
-        if (inp) {
-          inp.focus();
-          inp.setSelectionRange(inp.value.length, inp.value.length);
+      if(ctx.view==='bank')highlight();
+      window.scrollTo(0,newPage?0:scrollY);
+    }
+    function highlight(){
+      if(!ctx.bankFilter.query.trim())return;
+      for(const block of appEl.querySelectorAll('.search-copy')){
+        const walker=document.createTreeWalker(block,NodeFilter.SHOW_TEXT);
+        const nodes=[];
+        while(walker.nextNode())if(!walker.currentNode.parentElement.closest('math,svg'))nodes.push(walker.currentNode);
+        for(const node of nodes){
+          const parts=node.data.split(/([\p{L}\d]+)/gu);
+          node.replaceWith(...parts.map((part,i)=>{
+            if(i%2===0||!ctx.searchHit(part))return part;
+            const mark=document.createElement('mark');
+            mark.textContent=part;return mark;
+          }));
         }
-        ctx._keepBankFocus = false;
-      } else window.scrollTo(0,newPage?0:scrollY);
+      }
+    }
+    function refreshResults(){
+      document.getElementById('bank-results').innerHTML=root.ExamUI.bankResults(ctx);
+      highlight();
+    }
+    function openFolder(id){
+      ctx.setupDraft={subjectIds:[id],mode:'regular',count:'all'};
+      ctx.view='folder';ctx.session=null;ctx.flashMessage=null;render();
+    }
+    function confirmRemoval(f){
+      return !ctx.state.sessions[f.id]||confirm('Изменение состава папки завершит сохранённую попытку. Продолжить?');
+    }
+    function editFolders(btn,rename){
+      const qid=btn.dataset.q;
+      const dialog=document.createElement('dialog');
+      dialog.innerHTML=root.ExamUI.folderDialog(ctx,qid,rename);
+      appEl.append(dialog);
+      dialog.onclose=()=>dialog.remove();
+      const form=dialog.querySelector('form'), input=form.elements.namedItem('title');
+      input.oninput=()=>input.setCustomValidity('');
+      form.onsubmit=e=>{
+        e.preventDefault();
+        const name=input.value.trim(), folders=ctx.state.folders;
+        if((!name&&(!qid||!folders.length))||(name&&folders.some(f=>f!==rename&&f.name.toLowerCase()===name.toLowerCase()))){
+          input.setCustomValidity(name?'Такая папка уже есть':'Введите название');
+          input.reportValidity();return;
+        }
+        if(qid){
+          const selected=new Set([...form.querySelectorAll(':checked')].map(x=>x.dataset.folder));
+          const removed=folders.filter(f=>!selected.has(f.id)&&f.ids.includes(qid));
+          if(!removed.every(confirmRemoval))return;
+          for(const f of removed){
+            f.ids=f.ids.filter(id=>id!==qid);
+            delete ctx.state.sessions[f.id];
+          }
+          for(const f of folders)if(selected.has(f.id)&&!f.ids.includes(qid))f.ids.push(qid);
+        }
+        if(rename){rename.name=name;registerFolder(rename)}
+        else if(name){
+          const folder={id:'folder-'+Date.now().toString(36),name,ids:qid?[qid]:[]};
+          folders.unshift(folder);registerFolder(folder);
+        }
+        dialog.close();persist();
+        if(qid&&ctx.storageAvailable)btn.textContent=root.ExamUI.saveLabel(ctx,questionById.get(qid));
+        else render();
+      };
+      dialog.showModal();
+      if(!qid||!ctx.state.folders.length){input.focus();input.select()}
     }
     appEl.addEventListener('toggle',e=>{
       if(e.target.open){
@@ -2820,9 +3021,44 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         ctx.view=ctx.session.finished?'summary':'session';
         render();return;
       }
-      if(action==='open-bank'){
-        ctx.bankFilter={subject:btn.dataset.subject,type:'all',query:'',onlyDiscrepancies:false};
-        ctx.view='bank';render();return;
+      if(action==='open-folder'){openFolder(btn.dataset.id);return}
+      if(action==='close-folder'){btn.closest('dialog').close();return}
+      if(action==='save-item'&&ctx.bankFilter.folder){
+        const f=subjectById.get(ctx.bankFilter.folder).folder;
+        if(!f.ids.includes(btn.dataset.q)){
+          f.ids.push(btn.dataset.q);persist();
+          if(ctx.storageAvailable)btn.textContent='✓ Добавлено';
+          else render();
+          return;
+        }
+      }
+      if(action==='save-item'||action==='new-folder'){editFolders(btn);return}
+      if(ctx.view==='folder'){
+        const f=subjectById.get(ctx.setupDraft.subjectIds[0]).folder;
+        if(action==='rename-folder'){editFolders(btn,f);return}
+        if(action==='delete-folder'){
+          if(!confirm('Удалить папку «'+f.name+'» и её сохранённую попытку? Прогресс по вопросам останется.'))return;
+          ctx.state.folders=ctx.state.folders.filter(x=>x!==f);
+          delete ctx.state.sessions[f.id];subjectById.delete(f.id);
+          ctx.view='folders';persist();render();return;
+        }
+        if(action==='remove-item'){
+          if(!confirmRemoval(f))return;
+          f.ids=f.ids.filter(id=>id!==btn.dataset.q);
+          delete ctx.state.sessions[f.id];persist();render();return;
+        }
+        if(action==='study-folder'){
+          if(ctx.state.sessions[f.id]&&!confirm('Начать заново и заменить сохранённую попытку?'))return;
+          startSessionWithSettings({subjectIds:[f.id],onlyIds:[...f.ids],mode:btn.dataset.mode,count:'all'});return;
+        }
+      }
+      if(action==='bank-more'){ctx.bankFilter.limit+=20;refreshResults();return}
+      if(action==='open-bank'||action==='bank-clear'){
+        const old=ctx.bankFilter;
+        ctx.bankFilter={subject:btn.dataset.subject||'all',type:'all',query:'',onlyDiscrepancies:false,limit:20,
+          origin:btn.dataset.subject||(action==='bank-clear'&&old.origin),
+          folder:btn.dataset.folder||(action==='bank-clear'&&old.folder)};
+        ctx.view='bank';render();document.getElementById('bank-search').focus({preventScroll:true});return;
       }
       if(action==='retry'){
         const ids=root.ExamUI.remaining(ctx.session);
@@ -3036,15 +3272,11 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         appEl.querySelector('[data-action="reset-subject"]').disabled = !subjectById.has(target.value);
         return;
       }
-      if (target.id === 'bank-type') {
-        ctx.bankFilter.type = target.value;
-        render();
-        return;
-      }
-      if (target.id === 'bank-discrepancies') {
-        ctx.bankFilter.onlyDiscrepancies = target.checked;
-        render();
-        return;
+      if (['bank-type','bank-subject','bank-discrepancies'].includes(target.id)){
+        const f=ctx.bankFilter;
+        if(target.id==='bank-discrepancies')f.onlyDiscrepancies=target.checked;
+        else f[target.id.slice(5)]=target.value;
+        f.limit=20;refreshResults();
       }
     });
 
@@ -3062,8 +3294,8 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
         appEl.querySelectorAll('[data-count]').forEach(b=>b.setAttribute('aria-pressed','false'));
       } else if (target.id === 'bank-search') {
         ctx.bankFilter.query = target.value;
-        ctx._keepBankFocus = true;
-        render();
+        ctx.bankFilter.limit=20;
+        refreshResults();
       }
     });
 
