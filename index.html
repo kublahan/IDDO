@@ -33,6 +33,7 @@ button,input,select,textarea,.btn{font:inherit;color:inherit;background:var(--pa
 button,.btn,summary,select,label{cursor:pointer}
 button,.btn{font-weight:550;font-size:16px;transition:background .12s}
 button:disabled{cursor:default}
+button[data-action=save-item]:disabled,.folder-link:disabled{color:var(--muted)}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 button:hover:not(:disabled),button[aria-pressed=true]:not(.option-item),.is-selected{color:var(--accent);background:var(--soft);border-color:var(--accent)}
 .brand,.theme,.link,.quiet,.star{border:0;background:none;color:var(--accent);padding:8px 5px}
@@ -2636,14 +2637,16 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
   }
   function saveLabel(ctx,q){
     const target=ctx.subjectById.get(ctx.bankFilter.folder)?.folder;
-    if(target)return target.ids.includes(q.id)?'✓ Добавлено':'+ Добавить';
-    const n=ctx.state.folders.filter(f=>f.ids.includes(q.id)).length;
+    if(target)return ctx.folderHas(target,q.id)?'✓ Добавлено':'+ Добавить';
+    const n=ctx.state.folders.filter(f=>ctx.folderHas(f,q.id)).length;
     return n?'✓ В папках · '+n:'+ В папку';
   }
   function bankCard(ctx,q,folder){
+    const target=ctx.subjectById.get(ctx.bankFilter.folder)?.folder;
+    const disabled=target&&ctx.folderHas(target,q.id)?'disabled':'';
     return `<article data-bank-id="${q.id}"><div class="line">
       <small>${esc(ctx.subjectById.get(q.subject).title)} · № ${Number(q.id.slice(-3))} · ${TYPE_LABELS[q.type]}</small>
-      ${folder&&folder.shared&&!folder.mine&&!folder.added.includes(q.id)?'':folder?button('remove-item','Убрать',`data-q="${q.id}"`,'link'):button('save-item',saveLabel(ctx,q),`data-q="${q.id}"`,'link')}
+      ${folder&&folder.shared&&!folder.mine&&!folder.added.includes(q.id)?'':folder?button('remove-item','Убрать',`data-q="${q.id}"`,'link'):button('save-item',saveLabel(ctx,q),`data-q="${q.id}" ${disabled}`,'link')}
       </div><small>${esc(q.topic)}</small>
       <div class="search-copy">${prompt(q)}${itemsPreview(q)}</div>
       <details><summary>Показать ответ</summary>${renderSolution(q,ExamChecker.prepareQuestionView(q,false),null,'source')}${renderAnswerNotes(q)}</details></article>`;
@@ -2698,14 +2701,14 @@ window.EXAM_DATA = {"variant1":[{"id":"variant1-01","subject":"variant1","topic"
     if(!ctx.cloudReady)return ctx.cloudError?button('reconnect','Повторить подключение'):'<p>Загружаем папки…</p>';
     if(!ctx.shared.length)return '<p>Создайте первую папку в разделе «Общие папки» на главной странице.</p>';
     return `<p>Добавленный вопрос увидят все участники.</p>${ctx.shared.map(f=>{
-      const added=f.ids.includes(ctx.picking);
+      const added=ctx.folderHas(f,ctx.picking);
       return button('public-add',`<span>${esc(f.name)}</span><span>${added?'✓ Добавлено':'+ Добавить'}</span>`,`type="button" data-id="${f.id}" ${added?'disabled':''}`,'line folder-link');
     }).join('')}`;
   }
   function folderDialog(ctx,qid,rename){
     return `<form id="folder-form"><div class="line"><h2>${qid?'Добавить в папку':rename?'Переименовать папку':'Новая папка'}</h2>${button('close-folder','×','type="button" aria-label="Закрыть"','theme')}</div>
       ${qid?button('pick-shared','Выбрать общую папку ›',`type="button" data-q="${qid}"`,'link'):''}
-      ${qid?ctx.state.folders.map(f=>`<label class="folder-check"><input type="checkbox" data-folder="${f.id}" ${f.ids.includes(qid)?'checked':''}> ${esc(f.name)}</label>`).join(''):''}
+      ${qid?ctx.state.folders.map(f=>`<label class="folder-check"><input type="checkbox" data-folder="${f.id}" ${ctx.folderHas(f,qid)?'checked disabled':''}> ${esc(f.name)}${ctx.folderHas(f,qid)?' · Уже в папке':''}</label>`).join(''):''}
       <label>${qid?'Новая папка':'Название'}<input name="title" maxlength="80" placeholder="Например, к экзамену" value="${esc(rename?.name||'')}" ${qid&&ctx.state.folders.length?'':'required'}></label>
       <div class="row"> <button class="primary">${qid?'Готово':rename?'Сохранить':'Создать'}</button>${button('close-folder','Отмена','type="button"','quiet')}</div></form>`;
   }
@@ -2765,7 +2768,16 @@ window.connectSharedFolders=async function(onChange,onError){
     create:name=>db.addDoc(folders,{name,owner:uid,items:{},last:'',created:db.serverTimestamp()}),
     rename:(f,name)=>db.updateDoc(ref(f),{name}),
     remove:f=>db.deleteDoc(ref(f)),
-    item:(f,id,add)=>db.updateDoc(ref(f),{['items.'+id]:add?uid:db.deleteField(),last:id})
+    item(f,id,add,group=[id]){
+      const doc=ref(f), patch={['items.'+id]:add?uid:db.deleteField(),last:id};
+      if(!add)return db.updateDoc(doc,patch);
+      return db.runTransaction(db.getFirestore(project),async tx=>{
+        const snapshot=await tx.get(doc);
+        if(!snapshot.exists())throw Error('Folder deleted');
+        const items=snapshot.data().items;
+        if(!group.some(key=>Object.hasOwn(items,key)))tx.update(doc,patch);
+      });
+    }
   };
 };
 
@@ -2792,7 +2804,20 @@ window.connectSharedFolders=async function(onChange,onError){
     const storage = root.ExamStorage.createStorageManager();
     const state = storage.load();
 
+    // Only group identical tasks, including all formulas, choices and answer keys.
+    const signatures=new Map(), equivalents=new Map();
+    for(const q of questions){
+      const {id,page,sourcePdf,sourceDiscrepancy,explanation,topic,...task}=q;
+      const key=JSON.stringify(task);
+      if(!signatures.has(key))signatures.set(key,[]);
+      const group=signatures.get(key);
+      group.push(id);
+      equivalents.set(id,group);
+    }
+    const has=(folder,id)=>equivalents.get(id).some(key=>folder.ids.includes(key));
+    const pending=new Set();
     const ctx = {
+      folderHas:has,
       shared:[],cloudReady:false,
       subjects,
       papers,
@@ -3003,8 +3028,7 @@ window.connectSharedFolders=async function(onChange,onError){
           if(!find(id)){
             ctx.view='shared';ctx.flashMessage={text:'Папка удалена.'};
           }else if(ctx.view==='bank'){
-            for(const b of appEl.querySelectorAll('[data-action="save-item"]'))
-              b.textContent=root.ExamUI.saveLabel(ctx,questionById.get(b.dataset.q));
+            syncButtons();
             return;
           }
         }
@@ -3013,6 +3037,21 @@ window.connectSharedFolders=async function(onChange,onError){
         if(n!==generation)return;
         cloud=client;stopWatching=client.watch();
       }).catch(fail);
+    }
+    function syncButtons(){
+      if(ctx.view!=='bank')return;
+      const f=subjectById.get(ctx.bankFilter.folder)?.folder;
+      for(const b of appEl.querySelectorAll('[data-action="save-item"]')){
+        b.textContent=root.ExamUI.saveLabel(ctx,questionById.get(b.dataset.q));
+        b.disabled=!!f&&has(f,b.dataset.q);
+      }
+    }
+    async function addShared(btn,f,id){
+      const group=equivalents.get(id), key=f.id+':'+group[0];
+      if(has(f,id)||pending.has(key))return;
+      pending.add(key);
+      try{await changeShared(btn,()=>cloud.item(f,id,true,group))}
+      finally{pending.delete(key);syncButtons();drawPicker()}
     }
     async function changeShared(btn,write){
       if(!ctx.cloudReady){alert('Нет связи. Откройте общие папки и повторите подключение.');return}
@@ -3052,13 +3091,7 @@ window.connectSharedFolders=async function(onChange,onError){
         }
         if(qid){
           const selected=new Set([...form.querySelectorAll(':checked')].map(x=>x.dataset.folder));
-          const removed=folders.filter(f=>!selected.has(f.id)&&f.ids.includes(qid));
-          if(!removed.every(confirmRemoval))return;
-          for(const f of removed){
-            f.ids=f.ids.filter(id=>id!==qid);
-            delete ctx.state.sessions[f.id];
-          }
-          for(const f of folders)if(selected.has(f.id)&&!f.ids.includes(qid))f.ids.push(qid);
+          for(const f of folders)if(selected.has(f.id)&&!has(f,qid))f.ids.push(qid);
         }
         if(rename){rename.name=name;registerFolder(rename)}
         else if(name){
@@ -3066,7 +3099,7 @@ window.connectSharedFolders=async function(onChange,onError){
           folders.unshift(folder);registerFolder(folder);
         }
         dialog.close();persist();
-        if(qid&&ctx.storageAvailable)btn.textContent=root.ExamUI.saveLabel(ctx,questionById.get(qid));
+        if(qid&&ctx.storageAvailable)syncButtons();
         else render();
       };
       dialog.showModal();
@@ -3150,10 +3183,7 @@ window.connectSharedFolders=async function(onChange,onError){
       }
       if(action==='public-add'){
         const f=ctx.shared.find(x=>x.id===btn.dataset.id);
-        if(f&&ctx.picking&&!f.ids.includes(ctx.picking)){
-          const id=ctx.picking;
-          changeShared(btn,()=>cloud.item(f,id,true));
-        }
+        if(f&&ctx.picking)addShared(btn,f,ctx.picking);
         return;
       }
       if(action==='reconnect'){connect();if(ctx.picking)drawPicker();else render();return}
@@ -3174,16 +3204,14 @@ window.connectSharedFolders=async function(onChange,onError){
       if(action==='close-folder'){btn.closest('dialog').close();return}
       if(action==='save-item'&&ctx.bankFilter.folder){
         const f=subjectById.get(ctx.bankFilter.folder).folder;
-        if(f.shared){
-          if(!f.ids.includes(btn.dataset.q))changeShared(btn,()=>cloud.item(f,btn.dataset.q,true));
-          return;
-        }
-        if(!f.ids.includes(btn.dataset.q)){
+        if(has(f,btn.dataset.q))return;
+        if(f.shared)addShared(btn,f,btn.dataset.q);
+        else{
           f.ids.push(btn.dataset.q);persist();
-          if(ctx.storageAvailable)btn.textContent='✓ Добавлено';
+          if(ctx.storageAvailable)syncButtons();
           else render();
-          return;
         }
+        return;
       }
       if(action==='save-item'||action==='new-folder'){editFolders(btn);return}
       if(ctx.view==='folder'){
